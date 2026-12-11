@@ -33,6 +33,8 @@ public sealed class MainForm : Form
     bool half => winMode == WinMode.Half;
     DateTime? lastSyncedSave;
     UpdateInfo? update;
+    bool updating;
+    int manualUpdateGeneration;
 
     // UI
     Panel titleBar = null!; Label titleLbl = null!; PictureBox logo = null!;
@@ -952,6 +954,7 @@ public sealed class MainForm : Form
 
     void UpdateUpdateButton()
     {
+        bUpdate.Enabled = bCheckUpd.Enabled = !updating;
         if (update != null)
         {
             bUpdate.ForeColor = Look.Tok("ok-text", Theme.TitleBg);
@@ -968,9 +971,12 @@ public sealed class MainForm : Form
 
     async Task CheckUpdateSilently()
     {
+        if (updating) return;
+        var generation = manualUpdateGeneration;
         try
         {
             var u = await Updater.CheckAsync();
+            if (updating || IsDisposed || generation != manualUpdateGeneration) return;
             if (u != null && (update == null || u.Version > update.Version))
             {
                 update = u;
@@ -985,11 +991,10 @@ public sealed class MainForm : Form
         catch { }
     }
 
-    bool autoInstalling;
     async Task<bool> AutoInstall(UpdateInfo u)
     {
-        if (autoInstalling) return false;
-        autoInstalling = true;
+        updating = true;
+        UpdateUpdateButton();
         try
         {
             var file = await Updater.DownloadAsync(u, (_, _) => { }, CancellationToken.None);
@@ -999,14 +1004,30 @@ public sealed class MainForm : Form
             ExitApp();
             return true;
         }
-        catch { autoInstalling = false; return false; }
+        catch
+        {
+            updating = false;
+            UpdateUpdateButton();
+            return false;
+        }
     }
 
     void UpdateClicked()
     {
-        if (shot) return;
-        using var f = new UpdateForm(update);
-        if (f.ShowDialog(this) == DialogResult.OK && f.Installed) ExitApp();
+        if (shot || updating) return;
+        manualUpdateGeneration++;
+        updating = true;
+        UpdateUpdateButton();
+        try
+        {
+            using var f = new UpdateForm();
+            if (f.ShowDialog(this) == DialogResult.OK && f.Installed) ExitApp();
+        }
+        finally
+        {
+            updating = false;
+            if (!IsDisposed) UpdateUpdateButton();
+        }
     }
 
     // ---------------- GitHub sync ----------------

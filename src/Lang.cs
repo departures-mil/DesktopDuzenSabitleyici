@@ -89,6 +89,7 @@ public static class Lang
                          "يحفظ تلقائياً أيضاً عند كل تغيير، وقبل إيقاف التشغيل / السكون، وقبل تغيّر الشاشة. اختصار الحفظ اليدوي: Ctrl + Alt + S"),
         ["upd_title"] = ("Güncelleme", "Update", "التحديث"),
         ["upd_checking"] = ("Güncellemeler denetleniyor…", "Checking for updates…", "جارٍ التحقق من التحديثات…"),
+        ["upd_connection_failed"] = ("Güncelleme sunucusuna erişilemedi. Tekrar deneyin.", "Could not reach the update server. Try again.", "تعذّر الوصول إلى خادم التحديث. حاول مرة أخرى."),
         ["upd_latest"] = ("En güncel sürümü kullanıyorsunuz (v{0}).", "You are on the latest version (v{0}).", "أنت تستخدم أحدث إصدار (v{0})."),
         ["upd_downloading"] = ("v{0} indiriliyor…", "Downloading v{0}…", "جارٍ تنزيل v{0}…"),
         ["upd_downloading_patch"] = ("v{0} indiriliyor (yalnızca değişen kısımlar)…", "Downloading v{0} (changes only)…", "جارٍ تنزيل v{0} (التغييرات فقط)…"),

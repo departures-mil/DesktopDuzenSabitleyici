@@ -10,17 +10,15 @@ public sealed class UpdateForm : Form
     readonly ProgressBar bar;
     readonly Button bCancel;
     readonly CancellationTokenSource cts = new();
-    UpdateInfo? info;
-    bool downloading, patch;
+    bool running, patch;
     ProgressTracker? tracker;
 
     public bool Installed { get; private set; }
 
     int D(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
-    public UpdateForm(UpdateInfo? known)
+    public UpdateForm()
     {
-        info = known;
         Text = CoreStrings.T("fc.update");
         Icon = Theme.AppIcon();
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -37,7 +35,7 @@ public sealed class UpdateForm : Form
         bCancel = Theme.ActionButton(CoreStrings.T("fc.cancel"), Btn.Secondary);
         bCancel.AutoSize = false;
         bCancel.SetBounds(Lang.IsRtl ? D(24) : D(456), D(160), D(140), D(40));
-        bCancel.Click += (_, _) => { if (downloading) cts.Cancel(); else Close(); };
+        bCancel.Click += (_, _) => Close();
         Controls.AddRange(new Control[] { lTitle, lMode, bar, lInfo, bCancel });
 
         Shown += async (_, _) => await RunAsync();
@@ -45,27 +43,24 @@ public sealed class UpdateForm : Form
 
     async Task RunAsync()
     {
+        running = true;
         try
         {
+            lTitle.Text = CoreStrings.T("fc.update.checking");
+            bar.Style = ProgressBarStyle.Marquee;
+            var info = await Updater.CheckAsync(cts.Token);
+            bar.Style = ProgressBarStyle.Continuous;
             if (info == null)
             {
-                lTitle.Text = CoreStrings.T("fc.update.checking");
-                bar.Style = ProgressBarStyle.Marquee;
-                info = await Updater.CheckAsync();
-                bar.Style = ProgressBarStyle.Continuous;
-                if (info == null)
-                {
-                    lTitle.Text = CoreStrings.T1("fc.update.none", "v", Updater.CurrentText);
-                    bar.Value = bar.Maximum;
-                    bCancel.Text = CoreStrings.T("fc.ok");
-                    return;
-                }
+                lTitle.Text = CoreStrings.T1("fc.update.none", "v", Updater.CurrentText);
+                bar.Value = bar.Maximum;
+                bCancel.Text = CoreStrings.T("fc.ok");
+                return;
             }
 
             var ver = info.Version.ToString(3);
             lTitle.Text = CoreStrings.T1("fc.update.avail", "v", ver) + " — " + CoreStrings.T("fc.update.downloading");
             if (info.NeedsSetup) lInfo.Text = Lang.T("setup_needed");
-            downloading = true;
             var file = await Updater.DownloadAsync(info, (d, t) =>
             {
                 if (InvokeRequired) BeginInvoke(() => Progress(d, t)); else Progress(d, t);
@@ -80,28 +75,38 @@ public sealed class UpdateForm : Form
                 }
                 if (InvokeRequired) BeginInvoke(Set); else Set();
             });
-            downloading = false;
+            cts.Token.ThrowIfCancellationRequested();
 
             lTitle.Text = CoreStrings.T(info.NeedsSetup ? "fc.update.installing" : "fc.update.restarting");
-            bCancel.Enabled = false;
             Updater.ApplyAndRestart(file, info);
             Installed = true;
+            bCancel.Enabled = false;
             await Task.Delay(700);
-            DialogResult = DialogResult.OK;
-            Close();
         }
-        catch (OperationCanceledException)
-        {
-            Close();
-        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            downloading = false;
             bar.Style = ProgressBarStyle.Continuous;
             lTitle.Text = CoreStrings.T("fc.error");
-            lInfo.Text = CoreStrings.T1("fc.update.failed", "e", ex is HttpRequestException ? CoreStrings.T("fc.update.offline") : ex.Message);
+            var message = ex is HttpRequestException or OperationCanceledException
+                ? Lang.T("upd_connection_failed") : ex.Message;
+            lInfo.Text = CoreStrings.T1("fc.update.failed", "e", message);
             bCancel.Text = CoreStrings.T("fc.ok");
         }
+        finally
+        {
+            running = false;
+            if (Installed) DialogResult = DialogResult.OK;
+            else if (cts.IsCancellationRequested) Close();
+        }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (!running || e.CloseReason == CloseReason.WindowsShutDown) return;
+        e.Cancel = true;
+        if (!Installed) cts.Cancel();
     }
 
     void Progress(long done, long total)

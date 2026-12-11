@@ -270,6 +270,7 @@ await Group("KÖPRÜ: 1.0.11 güncelleyicisi + yeni istemci, yerel sahte GitHub 
                 body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { tag_name = "v1.1.0", assets }));
             }
             else if (path == "/latest/latest.json") body = files["latest.json"];
+            else if (path == "/unavailable") { st = 503; body = Array.Empty<byte>(); }
             else if (path.StartsWith("/dl/v1.1.0/") && files.TryGetValue(Uri.UnescapeDataString(path["/dl/v1.1.0/".Length..]), out var b)) body = b;
             else { st = 404; body = Encoding.UTF8.GetBytes("not found"); }
             ctx.Response.StatusCode = st;
@@ -296,7 +297,26 @@ await Group("KÖPRÜ: 1.0.11 güncelleyicisi + yeni istemci, yerel sahte GitHub 
 
     // --- yeni istemci ---
     Updater.ManifestUrl = Base + "/latest/latest.json";
+    Updater.ApiLatestUrl = Base + "/api/latest";
     Updater.DownloadBase = Base + "/dl";
+    var checkedUpdate = await Updater.CheckAsync();
+    Ok(checkedUpdate?.Url == Base + "/dl/v1.1.0/DesktopDuzenSabitleyici.exe", "güncelleme denetimi manifestten indirme adresini alır");
+    using (var canceled = new CancellationTokenSource())
+    {
+        canceled.Cancel();
+        bool checkCanceled = false;
+        try { await Updater.CheckAsync(canceled.Token); }
+        catch (OperationCanceledException) { checkCanceled = true; }
+        Ok(checkCanceled, "güncelleme denetimi iptal edilebilir");
+    }
+    Updater.ManifestUrl = Base + "/unavailable";
+    bool serverError = false;
+    try { await Updater.CheckAsync(); }
+    catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable) { serverError = true; }
+    Ok(serverError, "sunucu hatası sürümün güncel olduğu anlamına gelmez");
+    Updater.ManifestUrl = Base + "/missing-manifest";
+    var fallback = await Updater.CheckAsync();
+    Ok(fallback?.Url == checkedUpdate?.Url && fallback?.Sha256 == null, "manifest 404 ise eski GitHub API yolu kullanılır");
     var ni = Updater.Plan(manifest, new Version(1, 0, 11), "1.0.11")!;
     bool? mode = null;
     long lastDone = 0;

@@ -7,6 +7,10 @@ public static class News
 {
     public static readonly (string v, string tr, string en, string ar)[] Items =
     {
+        ("1.2.1",
+         "Güncelle düğmesi tek tıklamayla son sürümü kontrol eder ve yeni sürüm varsa indirmeyi başlatır. Arka plan güncellemesiyle çakışmalar önlendi.",
+         "The Update button checks for the latest version and starts the download in one click. Manual and automatic updates no longer overlap.",
+         "يتحقق زر التحديث من أحدث إصدار ويبدأ تنزيله بنقرة واحدة. لا تتداخل التحديثات اليدوية والتلقائية الآن."),
         ("1.2.0",
          "Ekran düzenleri artık anlaşılır adlarla görünür (Sadece dizüstü ekranı, Dizüstü + harici monitör gibi). Listede sağ tıklayıp istediğiniz adı verebilirsiniz. Hiç görülmemiş bir ekranda en çok benzeyen kayıt seçilir: aynı monitör, çözünürlük, oran ve ölçek dikkate alınır. Explorer yeniden başladığında düzen beklemeden geri gelir. Windows'un “Simgeleri otomatik düzenle” ve “Kılavuza hizala” ayarları açıksa uyarı çıkar ve tek tıkla kapatılabilir. Kayıt geçmişinde her kaydın küçük önizlemesi görünür. Program bilgisayar açılırken Windows'u yavaşlatmaz ve arka planda daha az bellek ile işlemci kullanır.",
          "Display setups now have clear names (Laptop screen only, Laptop + external monitor and so on). Right-click a record to give it your own name. On a screen never seen before, the most similar record is chosen by monitor, resolution, aspect ratio and scaling. When Explorer restarts, the layout comes back right away. If Windows “Auto arrange icons” or “Align icons to grid” is on, you get a warning and can turn it off with one click. Each record in the history shows a small preview. The program no longer slows Windows down at startup and uses less memory and CPU in the background.",

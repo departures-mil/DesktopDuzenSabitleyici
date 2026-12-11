@@ -63,7 +63,7 @@ public static class Updater
         var assets = m["assets"] as JsonObject ?? throw new InvalidDataException("latest.json: assets");
         var a = assets[setup ? SetupChannel : Channel] as JsonObject;
         if (a == null && setup) { a = assets[Channel] as JsonObject; setup = false; }
-        if (a == null) return null;
+        if (a == null) throw new InvalidDataException("latest.json: " + Channel);
         string Url(string file) => $"{DownloadBase}/v{v.ToString(3)}/{Uri.EscapeDataString(file)}";
         var file = (string?)a["file"] ?? throw new InvalidDataException("latest.json: file");
         string? pUrl = null, pSha = null;
@@ -80,27 +80,31 @@ public static class Updater
         return new UpdateInfo(v, Url(file), (long?)a["size"] ?? 0, pUrl, pSize, (string?)a["sha256"], pSha, setup, notes);
     }
 
-    public static async Task<UpdateInfo?> CheckAsync()
+    public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct = default)
     {
         using var http = NewClient();
         http.Timeout = TimeSpan.FromSeconds(20);
-        using (var res = await http.GetAsync(ManifestUrl + "?t=" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60))
+        using (var res = await http.GetAsync(ManifestUrl + "?t=" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60, ct))
         {
-            if (res.IsSuccessStatusCode) return Plan(await res.Content.ReadAsStringAsync(), Current, CurrentText);
-            if ((int)res.StatusCode != 404) return null;
+            if ((int)res.StatusCode != 404)
+            {
+                res.EnsureSuccessStatusCode();
+                return Plan(await res.Content.ReadAsStringAsync(ct), Current, CurrentText);
+            }
         }
         // latest.json'u olmayan (1.1.0 öncesi) bir release "latest" ise: eski yol, yalnızca tam exe.
         using var req = new HttpRequestMessage(HttpMethod.Get, ApiLatestUrl);
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        using var r2 = await http.SendAsync(req);
-        if (!r2.IsSuccessStatusCode) return null;
-        using var doc = JsonDocument.Parse(await r2.Content.ReadAsStringAsync());
+        using var r2 = await http.SendAsync(req, ct);
+        r2.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await r2.Content.ReadAsStringAsync(ct));
         var v = V(doc.RootElement.GetProperty("tag_name").GetString());
-        if (v == null || v <= Current) return null;
+        if (v == null) throw new InvalidDataException("GitHub: tag_name");
+        if (v <= Current) return null;
         foreach (var a in doc.RootElement.GetProperty("assets").EnumerateArray())
             if (string.Equals(a.GetProperty("name").GetString(), AssetName, StringComparison.OrdinalIgnoreCase))
                 return new UpdateInfo(v, a.GetProperty("browser_download_url").GetString()!, a.GetProperty("size").GetInt64());
-        return null;
+        throw new InvalidDataException("GitHub: " + AssetName);
     }
 
     /// <summary>
