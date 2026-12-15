@@ -171,12 +171,22 @@ public static class LayoutEngine
                     Row: sm != null ? rowMap[c.sr] : (int)Math.Round(Math.Clamp(c.e.RY, 0, 1) * (rows - 1))))
                 .ToList();
             if (!used.TryGetValue(tm.Device, out var set)) used[tm.Device] = set = new HashSet<(int, int)>();
-            var offset = FindOffset(set, points.Select(p => (p.Col, p.Row)).ToList(), cols, rows);
-            foreach (var p in points)
+            if (FindOffset(set, points, cols, rows) is { } whole)
+                Place(points, whole);
+            else
             {
-                var (col, row) = NearestFree(set, p.Col + offset.X, p.Row + offset.Y, cols, rows);
-                if (!set.Add((col, row))) continue; // the target screen has no free cell
-                result.Add(new IconPos(p.Key, tWork.Left + col * tw, tWork.Top + row * th));
+                foreach (var block in ConnectedBlocks(points))
+                    Place(block, FindOffset(set, block, cols, rows) ?? Point.Empty);
+            }
+
+            void Place(List<(string Key, int Col, int Row)> block, Point offset)
+            {
+                foreach (var p in block)
+                {
+                    var (col, row) = NearestFree(set, p.Col + offset.X, p.Row + offset.Y, cols, rows);
+                    if (!set.Add((col, row))) continue; // the target screen has no free cell
+                    result.Add(new IconPos(p.Key, tWork.Left + col * tw, tWork.Top + row * th));
+                }
             }
         }
         return result;
@@ -200,9 +210,33 @@ public static class LayoutEngine
         return axes.Select(i => removed.Contains(i) ? 0 : (int)Math.Round(index++ * (to - 1.0) / Math.Max(1, count - 1))).ToArray();
     }
 
-    static Point FindOffset(HashSet<(int, int)> used, List<(int Col, int Row)> shape, int cols, int rows)
+    static IEnumerable<List<(string Key, int Col, int Row)>> ConnectedBlocks(List<(string Key, int Col, int Row)> shape)
     {
-        if (!shape.Any(p => used.Contains(p))) return Point.Empty;
+        var cells = shape.ToLookup(p => (p.Col, p.Row));
+        var remaining = cells.Select(g => g.Key).ToHashSet();
+        foreach (var origin in cells.Select(g => g.Key))
+        {
+            if (!remaining.Remove(origin)) continue;
+            var block = new List<(string Key, int Col, int Row)>();
+            var queue = new Queue<(int Col, int Row)>();
+            queue.Enqueue(origin);
+            while (queue.TryDequeue(out var cell))
+            {
+                block.AddRange(cells[cell]);
+                for (int dc = -1; dc <= 1; dc++)
+                for (int dr = -1; dr <= 1; dr++)
+                {
+                    var adjacent = (cell.Col + dc, cell.Row + dr);
+                    if (remaining.Remove(adjacent)) queue.Enqueue(adjacent);
+                }
+            }
+            yield return block;
+        }
+    }
+
+    static Point? FindOffset(HashSet<(int, int)> used, List<(string Key, int Col, int Row)> shape, int cols, int rows)
+    {
+        if (!shape.Any(p => used.Contains((p.Col, p.Row)))) return Point.Empty;
         int left = -shape.Min(p => p.Col), right = cols - 1 - shape.Max(p => p.Col);
         int top = -shape.Min(p => p.Row), bottom = rows - 1 - shape.Max(p => p.Row);
         Point best = Point.Empty;
@@ -217,7 +251,7 @@ public static class LayoutEngine
                 distance = d;
             }
         }
-        return best;
+        return distance == int.MaxValue ? null : best;
     }
 
     /// <summary>

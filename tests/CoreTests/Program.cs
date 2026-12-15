@@ -481,6 +481,21 @@ await Group("Ekran geçişi: gruplar, ekran profilleri ve boş hücreler", async
     var merged = LayoutEngine.Build(twoProfile, twoSnapshot, new() { sameRight }, spacing, out exact);
     Ok(!exact && merged.Count == 2 && merged.Select(i => (i.X, i.Y)).Distinct().Count() == 2
         && merged.All(i => sameRight.Work.Contains(i.X, i.Y)), "iki ekran bire düşünce simgeler üst üste binmez");
+    var edgeIcons = new List<IconPos>
+    {
+        new("existing-a", 0, 0), new("existing-b", 1800, 882),
+        new("moving-a", -1920, 0), new("moving-b", -1845, 0),
+        new("moving-c", -1920, 98), new("moving-d", -1845, 98), new("moving-far", -120, 882)
+    };
+    var crowded = LayoutEngine.Capture(edgeIcons, two, spacing, "manual");
+    var compactMerge = LayoutEngine.Build(twoProfile, crowded, new() { sameRight }, spacing, out _)
+        .ToDictionary(i => i.Key);
+    var blockStart = compactMerge["moving-a"];
+    Ok(compactMerge.Count == edgeIcons.Count
+        && compactMerge["moving-b"].X == blockStart.X + 75 && compactMerge["moving-b"].Y == blockStart.Y
+        && compactMerge["moving-c"].X == blockStart.X && compactMerge["moving-c"].Y == blockStart.Y + 98
+        && compactMerge["moving-d"].X == blockStart.X + 75 && compactMerge["moving-d"].Y == blockStart.Y + 98,
+        "iki kenarda da çakışma varsa taşınan blok tek parça hâlinde kaydırılır");
     await Task.CompletedTask;
 });
 
