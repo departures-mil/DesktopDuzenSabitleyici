@@ -70,6 +70,17 @@ public sealed class MainForm : Form
 
     int D(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keys)
+    {
+        if (keys == (Keys.Control | Keys.F))
+        {
+            using var finder = new WindowFind(this);
+            finder.ShowDialog(this);
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keys);
+    }
+
     public MainForm(bool startHidden, Settings? s = null, StoreData? st = null, bool screenshot = false)
     {
         this.startHidden = startHidden;
