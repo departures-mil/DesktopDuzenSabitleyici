@@ -27,14 +27,17 @@ public sealed class Guardian : IDisposable
     List<IconPos>? lastTrusted;       // last reading taken while trusted
     string lastTrustedKey = "";
     List<MonitorInfo> lastTrustedMons = new();
+    Size lastTrustedSpacing;
     DateTime quarantineUntil = DateTime.MinValue;
 
     string lastKey = "";
     IntPtr lastViewHwnd;
+    Size lastViewSpacing;
     Dictionary<string, Point>? baseline;
     Dictionary<string, Point>? candidate;
     DateTime suppressUntil = DateTime.MinValue;
     int restoreStep = -1;
+    int restoreErrors;
     List<IconPos>? target;
     bool targetExact, targetManual;
     string? forcedSnapId;
@@ -77,7 +80,7 @@ public sealed class Guardian : IDisposable
     {
         Monitors = DisplayInfo.GetMonitors();
         lastKey = DisplayInfo.KeyOf(Monitors);
-        SystemEvents.DisplaySettingsChanging += OnSystemDisplayChanged;
+        SystemEvents.DisplaySettingsChanging += OnSystemDisplayChanging;
         SystemEvents.DisplaySettingsChanged += OnSystemDisplayChanged;
         SystemEvents.PowerModeChanged += OnPower;
         Emit("log_started", Friendly());
@@ -98,26 +101,51 @@ public sealed class Guardian : IDisposable
         if (until > quarantineUntil) quarantineUntil = until;
     }
 
+    void OnSystemDisplayChanging(object? s, EventArgs e)
+    {
+        Touch();
+        Quarantine();
+        PreserveBeforeChange();
+        trusted = false;
+        if (initialized && settings.Protect) ScheduleRestore(2500, forcedSnapId);
+    }
+
     void OnSystemDisplayChanged(object? s, EventArgs e)
     {
         DisplayKind.Invalidate();
         Touch();
         // Even if the setup ends up the same (a short flicker of resolution), Windows may shuffle the icons.
         Quarantine();
-        CheckDisplay();
+        RestoreAfterDisplaySignal();
     }
 
     void OnPower(object? s, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume) { DisplayKind.Invalidate(); Touch(); Quarantine(); Emit("log_resume"); CheckDisplay(); }
+        if (e.Mode == PowerModes.Resume)
+        {
+            DisplayKind.Invalidate();
+            Touch();
+            Quarantine();
+            Emit("log_resume");
+            RestoreAfterDisplaySignal();
+        }
         else if (e.Mode == PowerModes.Suspend) SaveBeforeShutdown("sleep", "log_sleep");
     }
 
-    void CheckDisplay()
+    void RestoreAfterDisplaySignal()
+    {
+        if (CheckDisplay() || !initialized || !settings.Protect) return;
+        PreserveBeforeChange();
+        trusted = false;
+        ScheduleRestore(2500, forcedSnapId);
+    }
+
+    bool CheckDisplay()
     {
         var mons = DisplayInfo.GetMonitors();
         var key = DisplayInfo.KeyOf(mons);
-        if (key == lastKey) return;
+        if (mons.Count == 0 || (key == lastKey && mons.Select(m => m.Work).SequenceEqual(Monitors.Select(m => m.Work))))
+            return false;
         PreserveBeforeChange();
         Monitors = mons;
         lastKey = key;
@@ -126,7 +154,8 @@ public sealed class Guardian : IDisposable
         Quarantine();
         Emit("log_changed", Friendly());
         Changed?.Invoke();
-        if (settings.Protect) ScheduleRestore(2500);
+        if (initialized && settings.Protect) ScheduleRestore(2500, forcedSnapId);
+        return true;
     }
 
     /// <summary>Bir şey oldu: birkaç dakika hızlı taramaya geç.</summary>
@@ -220,6 +249,13 @@ public sealed class Guardian : IDisposable
             return;
         }
         lastViewHwnd = DesktopIcons.LastViewHwnd;
+        if (lastViewSpacing != DesktopIcons.LastSpacing)
+        {
+            PreserveBeforeChange();
+            Quarantine();
+            ScheduleRestore(600);
+            return;
+        }
 
         if (IconCount != cur.Count) { IconCount = cur.Count; Changed?.Invoke(); }
         var map = ToMap(cur);
@@ -266,6 +302,7 @@ public sealed class Guardian : IDisposable
         initialized = true;
         IconCount = cur.Count;
         lastViewHwnd = DesktopIcons.LastViewHwnd;
+        lastViewSpacing = DesktopIcons.LastSpacing;
         baseline = ToMap(cur);
 
         if (store.Displays.Count == 0)
@@ -291,7 +328,7 @@ public sealed class Guardian : IDisposable
         if (src != null)
         {
             var t = LayoutEngine.Build(src.Value.p, src.Value.s, Monitors, DesktopIcons.LastSpacing, out bool exact);
-            if (!exact || LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) >= 3)
+            if (!exact || LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) > 0)
             {
                 // The desktop does not look like the saved layout of this screen (changed while the PC was off).
                 Quarantine();
@@ -310,6 +347,7 @@ public sealed class Guardian : IDisposable
         lastTrusted = cur;
         lastTrustedKey = lastKey;
         lastTrustedMons = Monitors;
+        lastTrustedSpacing = DesktopIcons.LastSpacing;
     }
 
     /// <summary>
@@ -320,12 +358,11 @@ public sealed class Guardian : IDisposable
     {
         if (!settings.Protect || Busy || !trusted || lastTrusted == null || lastTrusted.Count == 0 || lastTrustedKey != lastKey) return;
         var shape = LayoutEngine.Shape(lastTrustedMons, lastTrustedKey, FriendlyOf(lastTrustedMons));
-        var snap = LayoutEngine.Capture(lastTrusted, lastTrustedMons, DesktopIcons.LastSpacing, "presave");
+        var snap = LayoutEngine.Capture(lastTrusted, lastTrustedMons, lastTrustedSpacing, "presave");
         if (store.Add(shape, snap)) Emit("log_presave", snap.Icons.Count);
         store.LastKey = lastTrustedKey;
         Storage.SaveStore(store);
         LastSave = DateTime.Now;
-        lastTrusted = null;
     }
 
     /// <summary>Every 30 minutes: save the current layout (only a real user arrangement, never a half-restored one).</summary>
@@ -337,6 +374,7 @@ public sealed class Guardian : IDisposable
             if (DisplayInfo.CurrentKey() != lastKey) return;
             var cur = DesktopIcons.Read();
             if (cur.Count == 0) return;
+            if (InQuarantine && baseline != null && Compare(baseline, ToMap(cur)).moved) return;
             baseline = ToMap(cur);
             candidate = null;
             if (Save(cur, "auto")) Emit("log_autosave", cur.Count);
@@ -354,21 +392,25 @@ public sealed class Guardian : IDisposable
         List<IconPos>? cur = null;
         try
         {
-            if (DisplayInfo.CurrentKey() == lastKey) cur = DesktopIcons.Read();
+            if (!InQuarantine && DisplayInfo.CurrentKey() == lastKey) cur = DesktopIcons.Read();
         }
         catch { cur = null; }
         try
         {
             if (cur is { Count: > 0 }) { Save(cur, source); Emit(reasonKey, cur.Count); return; }
-            if (lastTrusted != null && lastTrustedKey == lastKey) { Save(lastTrusted, source); Emit(reasonKey, lastTrusted.Count); }
+            if (lastTrusted != null && lastTrustedKey == lastKey)
+            {
+                Save(lastTrusted, source, lastTrustedSpacing);
+                Emit(reasonKey, lastTrusted.Count);
+            }
         }
         catch { }
     }
 
-    bool Save(List<IconPos> cur, string source)
+    bool Save(List<IconPos> cur, string source, Size? spacing = null)
     {
         var shape = LayoutEngine.Shape(Monitors, lastKey, Friendly());
-        var snap = LayoutEngine.Capture(cur, Monitors, DesktopIcons.LastSpacing, source);
+        var snap = LayoutEngine.Capture(cur, Monitors, spacing ?? DesktopIcons.LastSpacing, source);
         bool added = store.Add(shape, snap);
         store.LastKey = lastKey;
         Storage.SaveStore(store);
@@ -383,6 +425,7 @@ public sealed class Guardian : IDisposable
         try
         {
             CheckDisplay();
+            if (Busy) return;
             var cur = DesktopIcons.Read();
             IconCount = cur.Count;
             baseline = ToMap(cur);
@@ -419,7 +462,9 @@ public sealed class Guardian : IDisposable
     public void ScheduleRestore(int delayMs, string? snapId = null)
     {
         restoreTimer.Stop();
+        trusted = false;
         restoreStep = 0;
+        restoreErrors = 0;
         target = null;
         forcedSnapId = snapId;
         restoreTimer.Interval = Math.Max(50, delayMs);
@@ -432,25 +477,29 @@ public sealed class Guardian : IDisposable
     /// </summary>
     (Profile p, Snapshot s)? ChooseSource()
     {
-        var c = LayoutEngine.Choose(store.Displays.Values, lastKey, Monitors);
+        var c = ChooseLayout();
         return c == null ? null : (c.Value.p, c.Value.s);
     }
+
+    (Profile p, Snapshot s, SourceKind kind)? ChooseLayout() =>
+        LayoutEngine.Choose(store.Displays.Values, lastKey, Monitors,
+            lastTrustedKey.Length > 0 ? lastTrustedKey : store.LastKey);
 
     /// <summary>Durum satırı için: bu ekranda hangi kayıt kullanılır (tam eşleşme / aynı ekranlar / en benzer).</summary>
     public (Profile p, SourceKind kind)? DescribeSource()
     {
-        var c = LayoutEngine.Choose(store.Displays.Values, lastKey, Monitors.Count > 0 ? Monitors : DisplayInfo.GetMonitors());
+        var c = Monitors.Count > 0 ? ChooseLayout() : LayoutEngine.Choose(store.Displays.Values, lastKey, DisplayInfo.GetMonitors());
         return c == null ? null : (c.Value.p, c.Value.kind);
     }
 
-    List<IconPos>? ComputeTarget(out bool exact, IEnumerable<string>? present = null)
+    List<IconPos>? ComputeTarget(out bool exact, List<IconPos> present)
     {
         exact = false;
-        Monitors = DisplayInfo.GetMonitors();
-        lastKey = DisplayInfo.KeyOf(Monitors);
-        (Profile p, Snapshot s)? src = forcedSnapId != null ? store.Find(forcedSnapId) : ChooseSource();
+        var choice = forcedSnapId == null ? ChooseLayout() : null;
+        (Profile p, Snapshot s)? src = forcedSnapId != null ? store.Find(forcedSnapId)
+            : choice is { } selected ? (selected.p, selected.s) : null;
         if (src == null || src.Value.s.Icons.Count == 0) return null;
-        if (forcedSnapId == null && LayoutEngine.Choose(store.Displays.Values, lastKey, Monitors) is { } ch)
+        if (choice is { } ch)
         {
             LastSourceKind = ch.kind;
             if (ch.kind == SourceKind.Nearest) Emit("log_nearest", ch.p.Title);
@@ -465,16 +514,17 @@ public sealed class Guardian : IDisposable
         Touch();
         try
         {
+            if (CheckDisplay()) return;
+            var cur = DesktopIcons.Read();
+            if (cur.Count == 0) throw new InvalidOperationException("Explorer desktop view is not ready");
+            if (restoreStep > 0 && DesktopIcons.LastSpacing != lastViewSpacing) restoreStep = 0;
             if (restoreStep == 0)
             {
-                List<string>? present = null;
-                try { present = DesktopIcons.Read().Select(i => i.Key).ToList(); } catch { } // also refreshes spacing for the new screen
+                lastViewSpacing = DesktopIcons.LastSpacing;
                 targetManual = forcedSnapId != null;
-                target = ComputeTarget(out targetExact, present);
+                target = ComputeTarget(out targetExact, cur);
                 if (target == null) { Finish(); return; }
-                int n = DesktopIcons.Write(target, settings.DisableAutoArrange);
-                LastRestore = DateTime.Now;
-                Emit("log_restored", n, Lang.T(targetExact ? "how_exact" : "how_prop"));
+                DesktopIcons.Write(target, settings.DisableAutoArrange);
                 restoreStep = 1;
                 restoreTimer.Interval = 2500;
                 restoreTimer.Start();
@@ -482,7 +532,6 @@ public sealed class Guardian : IDisposable
             }
 
             // Windows sometimes keeps rearranging for a few seconds after a screen change; re-check and re-apply.
-            var cur = DesktopIcons.Read();
             if (target != null && LayoutEngine.Mismatches(target, cur, DesktopIcons.LastSpacing) > 0 && restoreStep < 4)
             {
                 DesktopIcons.Write(target, settings.DisableAutoArrange);
@@ -496,7 +545,7 @@ public sealed class Guardian : IDisposable
         catch (Exception ex)
         {
             Emit("log_err", ex.Message);
-            if (restoreStep < 4) { restoreStep++; restoreTimer.Interval = 3000; restoreTimer.Start(); }
+            if (++restoreErrors < 5) { restoreTimer.Interval = 3000; restoreTimer.Start(); }
             else Finish();
         }
     }
@@ -515,18 +564,26 @@ public sealed class Guardian : IDisposable
             var cur = DesktopIcons.Read();
             IconCount = cur.Count;
             lastViewHwnd = DesktopIcons.LastViewHwnd;
+            lastViewSpacing = DesktopIcons.LastSpacing;
             baseline = ToMap(cur);
-            if (wasManual && cur.Count > 0)
+            bool verified = t is { Count: > 0 } && cur.Count == t.Count
+                && t.All(i => baseline.ContainsKey(i.Key)) && LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) == 0;
+            trusted = false;
+            if (verified)
+            {
+                LastRestore = DateTime.Now;
+                Emit("log_restored", t!.Count, Lang.T(wasExact ? "how_exact" : "how_prop"));
+            }
+            if (wasManual && verified)
             {
                 // The user picked this record: it becomes the current layout of this screen.
                 trusted = true;
                 Save(cur, "manual");
             }
-            else if (t != null && wasExact && LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) <= 1)
+            else if (verified && wasExact)
                 trusted = true; // the saved layout of this exact screen is back in place
-            else if (t != null && !wasExact)
+            else if (verified)
             {
-                trusted = false; // adapted from another screen: not saved until the user touches it
                 Emit("log_adapted");
             }
             MarkTrusted(cur);
@@ -557,7 +614,7 @@ public sealed class Guardian : IDisposable
 
     public void Dispose()
     {
-        SystemEvents.DisplaySettingsChanging -= OnSystemDisplayChanged;
+        SystemEvents.DisplaySettingsChanging -= OnSystemDisplayChanging;
         SystemEvents.DisplaySettingsChanged -= OnSystemDisplayChanged;
         SystemEvents.PowerModeChanged -= OnPower;
         tick.Dispose();

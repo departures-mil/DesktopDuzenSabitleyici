@@ -7,6 +7,10 @@ public static class News
 {
     public static readonly (string v, string tr, string en, string ar)[] Items =
     {
+        ("1.2.2",
+         "Ekran, çözünürlük veya ölçek değiştiğinde simge grupları birlikte taşınır. Kayıtlı ekran düzenleri korunur ve Explorer hazır olana kadar geri yükleme yeniden denenir.",
+         "Icon groups move together when a display, resolution, or scale changes. Saved layouts are kept, and restoration retries while Explorer is getting ready.",
+         "تنتقل مجموعات الأيقونات معًا عند تغيير الشاشة أو الدقة أو التحجيم. تُحفظ ترتيبات الشاشات وتُعاد محاولة الاستعادة حتى يصبح مستكشف ويندوز جاهزًا."),
         ("1.2.1",
          "Güncelle düğmesi tek tıklamayla son sürümü kontrol eder ve yeni sürüm varsa indirmeyi başlatır. Arka plan güncellemesiyle çakışmalar önlendi.",
          "The Update button checks for the latest version and starts the download in one click. Manual and automatic updates no longer overlap.",

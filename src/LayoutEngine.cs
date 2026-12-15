@@ -10,15 +10,18 @@ public static class LayoutEngine
     /// 1) bu ekran düzeninin kendi kaydı, 2) aynı monitörlerin başka yerleşimi,
     /// 3) hiç görülmemiş ekran: en çok benzeyen ekran düzeni (aynı monitör modeli, çözünürlük, en-boy oranı, ölçek, sayı).
     /// </summary>
-    public static (Profile p, Snapshot s, SourceKind kind)? Choose(IEnumerable<Profile> all, string key, List<MonitorInfo> mons)
+    public static (Profile p, Snapshot s, SourceKind kind)? Choose(IEnumerable<Profile> all, string key, List<MonitorInfo> mons,
+        string? previousKey = null)
     {
-        var list = all.Where(p => p.Latest != null).ToList();
+        var list = all.Where(p => p.Latest is { Icons.Count: > 0 }).ToList();
         var exact = list.FirstOrDefault(p => p.Key == key);
         if (exact != null) return (exact, exact.Latest!, SourceKind.Exact);
+        var previous = list.FirstOrDefault(p => p.Key == previousKey && p.Latest!.Source != "old");
+        if (previous != null)
+            return (previous, previous.Latest!, SameScreens(previous, mons) ? SourceKind.SameScreens : SourceKind.Nearest);
         var same = list.Where(p => SameScreens(p, mons)).OrderByDescending(p => p.Latest!.SavedUtc).FirstOrDefault();
         if (same != null) return (same, same.Latest!, SourceKind.SameScreens);
-        var near = list.Where(p => p.Latest!.Icons.Count > 0)
-            .OrderByDescending(p => Similarity(p, mons))
+        var near = list.OrderByDescending(p => Similarity(p, mons))
             .ThenByDescending(p => p.Latest!.SavedUtc).FirstOrDefault();
         return near == null ? null : (near, near.Latest!, SourceKind.Nearest);
     }
@@ -110,6 +113,8 @@ public static class LayoutEngine
         if (mons.Count == 0) return result;
         var primary = mons.FirstOrDefault(m => m.Primary) ?? mons[0];
         var srcMons = src.Monitors.Count > 0 ? src.Monitors : StoreData.MonitorsFromKey(src.Key);
+        var assignments = AssignMonitors(srcMons, mons, primary);
+        var targetUse = assignments.Values.GroupBy(m => m.Device).ToDictionary(g => g.Key, g => g.Count());
         var srcSpacing = SpacingOf(snap, srcMons);
         int tw = Math.Max(20, targetSpacing.Width), th = Math.Max(20, targetSpacing.Height);
         var used = new Dictionary<string, HashSet<(int, int)>>();
@@ -118,10 +123,12 @@ public static class LayoutEngine
         foreach (var e in snap.Icons)
         {
             var sm = SourceMonitor(srcMons, e);
-            var tm = TargetMonitor(mons, primary, e, sm);
-            if (sm != null && sm.W == tm.Bounds.Width && sm.H == tm.Bounds.Height && sm.Dpi == tm.Dpi)
+            var tm = sm != null ? assignments[sm] : mons.FirstOrDefault(m => m.Model == e.Mon) ?? primary;
+            if (sm != null && targetUse[tm.Device] == 1 && sm.Model == tm.Model
+                && sm.W == tm.Bounds.Width && sm.H == tm.Bounds.Height && sm.Dpi == tm.Dpi
+                && sm.Work.Size == tm.Work.Size && srcSpacing == targetSpacing)
             {
-                int x = e.X - sm.X + tm.Bounds.X, y = e.Y - sm.Y + tm.Bounds.Y;
+                int x = e.X - sm.Work.Left + tm.Work.Left, y = e.Y - sm.Work.Top + tm.Work.Top;
                 result.Add(new IconPos(e.Key, x, y));
                 Mark(used, tm, (x - tm.Work.Left + tw / 2) / tw, (y - tm.Work.Top + th / 2) / th);
             }
@@ -138,8 +145,8 @@ public static class LayoutEngine
             var sWork = sm.Work;
             int sw = Math.Max(20, srcSpacing.Width), sh = Math.Max(20, srcSpacing.Height);
             int sCols = Math.Max(1, sWork.Width / sw), sRows = Math.Max(1, sWork.Height / sh);
-            int sc = Math.Clamp((int)Math.Round((e.X - sWork.Left) / (double)sw), 0, sCols - 1);
-            int sr = Math.Clamp((int)Math.Round((e.Y - sWork.Top) / (double)sh), 0, sRows - 1);
+            int sc = Math.Clamp((e.X - sWork.Left + sw / 2) / sw, 0, sCols);
+            int sr = Math.Clamp((e.Y - sWork.Top + sh / 2) / sh, 0, sRows);
             cells.Add((e, sm, tm, sc, sr, sCols, sRows));
         }
 
@@ -148,39 +155,69 @@ public static class LayoutEngine
         // Everything left of the cut keeps its distance from the left edge, everything right of it its
         // distance from the right edge (same for top/bottom). Whole rows and columns therefore stay aligned,
         // groups are never torn apart, and a bigger screen only gets extra empty space along the cuts.
-        var colSplit = new Dictionary<MonitorRec, int>();
-        var rowSplit = new Dictionary<MonitorRec, int>();
-        foreach (var g in cells.Where(c => c.sm != null).GroupBy(c => c.sm!))
+        foreach (var group in cells.GroupBy(c => (c.sm, c.tm))
+            .OrderByDescending(g => g.Key.sm?.Model == g.Key.tm.Model)
+            .ThenByDescending(g => g.Key.sm?.Primary == true))
         {
-            var f = g.First();
-            colSplit[g.Key] = Split(g.Select(c => (c.sc, c.sr)), f.sCols);
-            rowSplit[g.Key] = Split(g.Select(c => (c.sr, c.sc)), f.sRows);
-        }
-
-        // Place icons nearest to a corner first so the outer grid keeps its shape.
-        foreach (var c in cells.OrderBy(c => Score(c.e)))
-        {
-            var tWork = c.tm.Work;
+            var (sm, tm) = group.Key;
+            var tWork = tm.Work;
             int cols = Math.Max(1, tWork.Width / tw), rows = Math.Max(1, tWork.Height / th);
-            int col, row;
-            if (c.sm != null)
+            var first = group.First();
+            var colMap = AxisMap(group.Select(c => (c.sc, c.sr)), Math.Max(first.sCols, group.Max(c => c.sc) + 1), cols);
+            var rowMap = AxisMap(group.Select(c => (c.sr, c.sc)), Math.Max(first.sRows, group.Max(c => c.sr) + 1), rows);
+            var points = group.OrderBy(c => c.sr).ThenBy(c => c.sc).ThenBy(c => c.e.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(c => (c.e.Key,
+                    Col: sm != null ? colMap[c.sc] : (int)Math.Round(Math.Clamp(c.e.RX, 0, 1) * (cols - 1)),
+                    Row: sm != null ? rowMap[c.sr] : (int)Math.Round(Math.Clamp(c.e.RY, 0, 1) * (rows - 1))))
+                .ToList();
+            if (!used.TryGetValue(tm.Device, out var set)) used[tm.Device] = set = new HashSet<(int, int)>();
+            var offset = FindOffset(set, points.Select(p => (p.Col, p.Row)).ToList(), cols, rows);
+            foreach (var p in points)
             {
-                col = c.sc <= colSplit[c.sm] ? c.sc : cols - 1 - (c.sCols - 1 - c.sc);
-                row = c.sr <= rowSplit[c.sm] ? c.sr : rows - 1 - (c.sRows - 1 - c.sr);
+                var (col, row) = NearestFree(set, p.Col + offset.X, p.Row + offset.Y, cols, rows);
+                if (!set.Add((col, row))) continue; // the target screen has no free cell
+                result.Add(new IconPos(p.Key, tWork.Left + col * tw, tWork.Top + row * th));
             }
-            else
-            {
-                col = (int)Math.Round(c.e.RX * (cols - 1));
-                row = (int)Math.Round(c.e.RY * (rows - 1));
-            }
-            col = Math.Clamp(col, 0, cols - 1);
-            row = Math.Clamp(row, 0, rows - 1);
-            if (!used.TryGetValue(c.tm.Device, out var set)) used[c.tm.Device] = set = new HashSet<(int, int)>();
-            (col, row) = NearestFree(set, col, row, cols, rows);
-            set.Add((col, row));
-            result.Add(new IconPos(c.e.Key, tWork.Left + col * tw, tWork.Top + row * th));
         }
         return result;
+    }
+
+    static int[] AxisMap(IEnumerable<(int a, int b)> cells, int from, int to)
+    {
+        var axes = Enumerable.Range(0, from).ToList();
+        if (from <= to)
+        {
+            int split = Split(cells, from);
+            return axes.Select(i => i <= split ? i : i + to - from).ToArray();
+        }
+
+        var occupied = cells.Select(c => c.a).ToHashSet();
+        // Remove empty rows or columns before compressing any part of the occupied shape.
+        double center = (from - 1) / 2.0;
+        var removed = axes.Where(i => !occupied.Contains(i)).OrderBy(i => Math.Abs(i - center))
+            .Take(from - to).ToHashSet();
+        int count = from - removed.Count, index = 0;
+        return axes.Select(i => removed.Contains(i) ? 0 : (int)Math.Round(index++ * (to - 1.0) / Math.Max(1, count - 1))).ToArray();
+    }
+
+    static Point FindOffset(HashSet<(int, int)> used, List<(int Col, int Row)> shape, int cols, int rows)
+    {
+        if (!shape.Any(p => used.Contains(p))) return Point.Empty;
+        int left = -shape.Min(p => p.Col), right = cols - 1 - shape.Max(p => p.Col);
+        int top = -shape.Min(p => p.Row), bottom = rows - 1 - shape.Max(p => p.Row);
+        Point best = Point.Empty;
+        int distance = int.MaxValue;
+        for (int dx = left; dx <= right; dx++)
+        for (int dy = top; dy <= bottom; dy++)
+        {
+            int d = dx * dx + dy * dy;
+            if (d < distance && shape.All(p => !used.Contains((p.Col + dx, p.Row + dy))))
+            {
+                best = new Point(dx, dy);
+                distance = d;
+            }
+        }
+        return best;
     }
 
     /// <summary>
@@ -195,7 +232,8 @@ public static class LayoutEngine
         double bestScore = double.MaxValue, mid = (n - 1) / 2.0;
         for (int k = 0; k <= n - 2; k++)
         {
-            int bridges = set.Count(o => o.Item1 == k && set.Contains((k + 1, o.Item2)));
+            int bridges = set.Count(o => o.Item1 == k && (set.Contains((k + 1, o.Item2))
+                || set.Contains((k + 1, o.Item2 - 1)) || set.Contains((k + 1, o.Item2 + 1))));
             double score = bridges * 1000 + Math.Abs(k + 0.5 - mid);
             if (score <= bestScore) { bestScore = score; best = k; }
         }
@@ -207,33 +245,50 @@ public static class LayoutEngine
     /// (added later, e.g. on the other screen) are placed where the newest other record that knows them puts them.
     /// </summary>
     public static List<IconPos> BuildAll(IEnumerable<Profile> all, Profile src, Snapshot snap, List<MonitorInfo> mons,
-        Size spacing, IEnumerable<string>? present, out bool exact)
+        Size spacing, IReadOnlyList<IconPos> present, out bool exact)
     {
-        var result = Build(src, snap, mons, spacing, out exact);
-        if (present == null) return result;
+        var presentKeys = present.Select(i => i.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var known = new Snapshot { SpacingW = snap.SpacingW, SpacingH = snap.SpacingH,
+            Icons = snap.Icons.Where(i => presentKeys.Contains(i.Key)).ToList() };
+        var result = Build(src, known, mons, spacing, out exact);
+        if (mons.Count == 0) return result;
         var have = new HashSet<string>(result.Select(r => r.Key), StringComparer.OrdinalIgnoreCase);
-        var missing = present.Where(k => !have.Contains(k)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missing = presentKeys.Where(k => !have.Contains(k)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (missing.Count == 0) return result;
-        int tw = Math.Max(20, spacing.Width) / 2, th = Math.Max(20, spacing.Height) / 2;
+        int tw = Math.Max(20, spacing.Width), th = Math.Max(20, spacing.Height);
+        var hints = new Dictionary<string, IconPos>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in all.Where(p => p != src && p.Latest != null).OrderByDescending(p => p.Latest!.SavedUtc))
         {
             var snapP = p.Latest!;
             if (!snapP.Icons.Any(i => missing.Contains(i.Key))) continue;
             foreach (var t in Build(p, snapP, mons, spacing, out _).Where(t => missing.Contains(t.Key)))
+                hints.TryAdd(t.Key, t);
+            if (hints.Count == missing.Count) break;
+        }
+        var used = new Dictionary<string, HashSet<(int, int)>>();
+        foreach (var icon in result)
+        {
+            var m = DisplayInfo.For(mons, icon.X, icon.Y);
+            Mark(used, m, (icon.X - m.Work.Left + tw / 2) / tw, (icon.Y - m.Work.Top + th / 2) / th);
+        }
+        foreach (var icon in present.Where(i => missing.Contains(i.Key)).OrderBy(i => i.Y).ThenBy(i => i.X))
+        {
+            var position = hints.GetValueOrDefault(icon.Key) ?? icon;
+            var m = DisplayInfo.For(mons, position.X, position.Y);
+            var work = m.Work;
+            if (!used.TryGetValue(m.Device, out var set)) used[m.Device] = set = new HashSet<(int, int)>();
+            int cols = Math.Max(1, work.Width / tw), rows = Math.Max(1, work.Height / th);
+            int c = Math.Clamp((position.X - work.Left + tw / 2) / tw, 0, cols - 1);
+            int r = Math.Clamp((position.Y - work.Top + th / 2) / th, 0, rows - 1);
+            if (work.Contains(position.X, position.Y) && set.Add((c, r)))
             {
-                if (result.Any(r => Math.Abs(r.X - t.X) < tw && Math.Abs(r.Y - t.Y) < th)) continue; // cell taken
-                result.Add(t);
-                missing.Remove(t.Key);
+                result.Add(position);
+                continue;
             }
-            if (missing.Count == 0) break;
+            (c, r) = NearestFree(set, c, r, cols, rows);
+            if (set.Add((c, r))) result.Add(new IconPos(icon.Key, work.Left + c * tw, work.Top + r * th));
         }
         return result;
-    }
-
-    static double Score(IconEntry e)
-    {
-        double rx = e.RX, ry = e.RY;
-        return Math.Min(rx, 1 - rx) + Math.Min(ry, 1 - ry);
     }
 
     static void Mark(Dictionary<string, HashSet<(int, int)>> used, MonitorInfo m, int c, int r)
@@ -250,12 +305,28 @@ public static class LayoutEngine
                ?? srcMons.FirstOrDefault(m => m.Primary == e.Primary);
     }
 
-    static MonitorInfo TargetMonitor(List<MonitorInfo> mons, MonitorInfo primary, IconEntry e, MonitorRec? sm)
+    static Dictionary<MonitorRec, MonitorInfo> AssignMonitors(List<MonitorRec> source, List<MonitorInfo> target, MonitorInfo primary)
     {
-        string model = sm?.Model ?? e.Mon;
-        bool prim = sm?.Primary ?? e.Primary;
-        return mons.FirstOrDefault(m => m.Model == model)
-               ?? (prim ? primary : mons.FirstOrDefault(m => !m.Primary) ?? primary);
+        var result = new Dictionary<MonitorRec, MonitorInfo>();
+        var available = target.ToList();
+        var ordered = source.OrderByDescending(m => m.Primary).ToList();
+        foreach (var old in ordered)
+        {
+            var match = available.Where(m => m.Model == old.Model)
+                .OrderByDescending(m => m.Primary == old.Primary)
+                .ThenBy(m => Math.Abs((long)m.Bounds.X - old.X) + Math.Abs((long)m.Bounds.Y - old.Y))
+                .FirstOrDefault();
+            if (match == null) continue;
+            result[old] = match;
+            available.Remove(match);
+        }
+        foreach (var old in ordered.Where(m => !result.ContainsKey(m)))
+        {
+            var next = available.FirstOrDefault(m => m.Primary == old.Primary) ?? available.FirstOrDefault() ?? primary;
+            result[old] = next;
+            available.Remove(next);
+        }
+        return result;
     }
 
     /// <summary>Grid spacing of a snapshot: stored value, otherwise measured from the icon positions.</summary>
@@ -306,7 +377,7 @@ public static class LayoutEngine
     {
         var cur = new Dictionary<string, IconPos>(StringComparer.OrdinalIgnoreCase);
         foreach (var c in current) cur[c.Key] = c;
-        int tolX = Math.Max(8, spacing.Width / 2), tolY = Math.Max(8, spacing.Height / 2), bad = 0;
+        int tolX = Math.Max(8, spacing.Width / 3), tolY = Math.Max(8, spacing.Height / 3), bad = 0;
         foreach (var t in target)
             if (cur.TryGetValue(t.Key, out var c) && (Math.Abs(c.X - t.X) > tolX || Math.Abs(c.Y - t.Y) > tolY))
                 bad++;

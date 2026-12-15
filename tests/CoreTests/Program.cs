@@ -416,6 +416,74 @@ await Group("1.2.0: ekran profilleri, en benzer kayıt, adlar", async () =>
     await Task.CompletedTask;
 });
 
+await Group("Ekran geçişi: gruplar, ekran profilleri ve boş hücreler", async () =>
+{
+    MonitorInfo Screen(string id, string model, int x, int width, int height, int dpi, bool primary) =>
+        new(id, model, new Rectangle(x, 0, width, height), new Rectangle(x, 0, width, height - 40), primary, dpi);
+    var laptop = Screen("internal", "panel", 0, 2560, 1600, 168, true);
+    var external = Screen("external", "monitor", 0, 2560, 1440, 96, true);
+    var narrow = Screen("narrow", "projector", 0, 1280, 720, 96, true);
+    var laptopSpacing = new Size(133, 182);
+    var spacing = new Size(75, 98);
+    var icons = new List<IconPos> { new("left", 0, 0), new("right", 18 * 133, 0) };
+    for (int row = 0; row < 3; row++)
+    for (int col = 0; col < 4; col++)
+        icons.Add(new IconPos($"group-{row}-{col}", (15 + col) * 133, (5 + row) * 182));
+    var from = LayoutEngine.Shape(new() { laptop }, DisplayInfo.KeyOf(new() { laptop }), "laptop");
+    var snapshot = LayoutEngine.Capture(icons, new() { laptop }, laptopSpacing, "manual");
+    from.History.Add(snapshot);
+
+    void CheckCompactBlock(List<IconPos> positions, MonitorInfo screen, string name)
+    {
+        var p = positions.ToDictionary(i => i.Key);
+        bool compact = positions.Count == icons.Count && positions.All(i => screen.Work.Contains(i.X, i.Y))
+            && positions.Select(i => (i.X, i.Y)).Distinct().Count() == positions.Count
+            && p["left"].X == screen.Work.Left;
+        if (compact)
+        {
+            var first = p["group-0-0"];
+            compact = Enumerable.Range(0, 3).All(r => Enumerable.Range(0, 4).All(c =>
+                p[$"group-{r}-{c}"].X == first.X + c * spacing.Width &&
+                p[$"group-{r}-{c}"].Y == first.Y + r * spacing.Height));
+        }
+        Ok(compact, name);
+    }
+
+    var wide = LayoutEngine.Build(from, snapshot, new() { external }, spacing, out bool exact);
+    Ok(!exact && wide.Single(i => i.Key == "right").X == 33 * 75, "sağ kenardaki simge sağ kenara bağlı");
+    CheckCompactBlock(wide, external, "2560×1600 %175 → 2560×1440 %100: sağ alt blok aynı şekilde kalır");
+    CheckCompactBlock(LayoutEngine.Build(from, snapshot, new() { narrow }, spacing, out _), narrow,
+        "daha az hücreli projektör: boşluklar daralır, sağ alt blok korunur");
+
+    var externalProfile = LayoutEngine.Shape(new() { external }, DisplayInfo.KeyOf(new() { external }), "external");
+    var savedOnExternal = LayoutEngine.Capture(wide, new() { external }, spacing, "manual");
+    externalProfile.History.Add(savedOnExternal);
+    var chosenBack = LayoutEngine.Choose(new[] { from, externalProfile }, from.Key, new() { laptop }, externalProfile.Key);
+    Ok(chosenBack?.kind == SourceKind.Exact && chosenBack?.s == snapshot, "laptopa dönüşte orijinal kayıt seçilir");
+    var restored = LayoutEngine.Build(from, snapshot, new() { laptop }, laptopSpacing, out exact);
+    Ok(exact && restored.SequenceEqual(icons), "laptopa dönüşte her simge aynı koordinata gider");
+    var newScreen = LayoutEngine.Choose(new[] { from, externalProfile }, DisplayInfo.KeyOf(new() { narrow }), new() { narrow }, from.Key);
+    Ok(newScreen?.s == snapshot, "kayıtsız ekran için son güvenilir düzen kullanılır");
+
+    var allPresent = icons.Append(new IconPos("new-file", 0, 0)).ToList();
+    var withNew = LayoutEngine.BuildAll(new[] { from }, from, snapshot, new() { external }, spacing, allPresent, out _);
+    Ok(withNew.Count == icons.Count + 1 && withNew.Single(i => i.Key == "left").X == 0
+        && withNew.Select(i => (i.X, i.Y)).Distinct().Count() == withNew.Count, "yeni simge kayıtlı simgeyle çakışmaz");
+
+    var sameLeft = Screen("left", "identical", -1920, 1920, 1080, 96, false);
+    var sameRight = Screen("right", "identical", 0, 1920, 1080, 96, true);
+    var two = new List<MonitorInfo> { sameLeft, sameRight };
+    var twoProfile = LayoutEngine.Shape(two, DisplayInfo.KeyOf(two), "two");
+    var twoSnapshot = LayoutEngine.Capture(new() { new("left-icon", -1845, 98), new("right-icon", 75, 98) }, two, spacing, "manual");
+    var swapped = LayoutEngine.Build(twoProfile, twoSnapshot, two, spacing, out exact);
+    Ok(exact && swapped.Single(i => i.Key == "left-icon").X == -1845
+        && swapped.Single(i => i.Key == "right-icon").X == 75, "aynı model iki ekran ayrı kalır");
+    var merged = LayoutEngine.Build(twoProfile, twoSnapshot, new() { sameRight }, spacing, out exact);
+    Ok(!exact && merged.Count == 2 && merged.Select(i => (i.X, i.Y)).Distinct().Count() == 2
+        && merged.All(i => sameRight.Work.Contains(i.X, i.Y)), "iki ekran bire düşünce simgeler üst üste binmez");
+    await Task.CompletedTask;
+});
+
 Console.WriteLine($"\n{pass} geçti, {fail} başarısız");
 return fail == 0 ? 0 : 1;
 
