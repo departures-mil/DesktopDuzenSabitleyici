@@ -33,6 +33,21 @@ public sealed class MainForm : Form
     bool half => winMode == WinMode.Half;
     DateTime? lastSyncedSave;
     UpdateInfo? update;
+    Version? promptedVersion;
+
+    async Task PromptForUpdate()
+    {
+        if (shot || !Visible || updating || update is not { } latest || promptedVersion == latest.Version) return;
+        promptedVersion = latest.Version;
+        var apply = new TaskDialogButton(CoreStrings.T("fc.ann.update"));
+        var later = new TaskDialogButton(Lang.Current switch { "en" => "Later", "ar" => "لاحقاً", _ => "Daha sonra" });
+        var page = new TaskDialogPage {
+            Caption = Lang.T("app_title"),
+            Heading = CoreStrings.T1("fc.update.avail", "v", latest.Version.ToString(3)),
+            Buttons = { apply, later }, DefaultButton = later, AllowCancel = true
+        };
+        if (TaskDialog.ShowDialog(this, page) == apply) await AutoInstall(latest);
+    }
     bool updating;
     int manualUpdateGeneration;
 
@@ -141,6 +156,7 @@ public sealed class MainForm : Form
             if (Installer.MigrateName(store)) Storage.SaveStore(store);
             SystemEvents.UserPreferenceChanged += OnSystemPrefs;
         }
+        VisibleChanged += async (_, _) => await PromptForUpdate();
         updateTimer.Tick += async (_, _) => await CheckUpdateSilently();
         autoSyncTimer.Tick += async (_, _) => await AutoSync();
         usageTimer.Tick += (_, _) => UpdateUsage();
@@ -1030,10 +1046,7 @@ public sealed class MainForm : Form
                 update = u;
                 OnLog("log_update", new object[] { u.Version.ToString(3) });
                 UpdateUpdateButton();
-                // 1.1.2: otomatik güncelleme — sorulmadan arka planda indirilir, doğrulanır ve sessiz kurulur;
-                // program birkaç saniyede kendiliğinden yeniden açılır (kayıtlar önce kaydedilir). Hata olursa düğme/balon kalır.
-                if (!shot && await AutoInstall(u)) return;
-                tray.ShowBalloonTip(4000, Lang.T("app_title"), Lang.F("tt_update_new", u.Version.ToString(3)), ToolTipIcon.Info);
+                await PromptForUpdate();
             }
         }
         catch { }

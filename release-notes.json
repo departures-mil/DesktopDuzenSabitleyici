@@ -1,5 +1,5 @@
 {
-  "tr": "Simge profillerini yedekleyip içe aktarın.",
-  "en": "Back up and import icon profiles.",
-  "ar": "انسخ ملفات تعريف الأيقونات احتياطياً واستوردها."
+  "tr": "Yeni sürüm bulunduğunda açılışta güncelleme veya erteleme seçeneği gösterilir.",
+  "en": "Choose to install or defer a new update at startup.",
+  "ar": "اختر تثبيت التحديث الجديد أو تأجيله عند بدء التشغيل."
 }
