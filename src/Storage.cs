@@ -325,10 +325,10 @@ public static class Storage
         return s;
     }
 
-    public static void SaveStore(StoreData s)
+    public static void SaveStore(StoreData s, bool throwOnError = false)
     {
         SpillArchive(s);
-        Save(StorePath, s, keepBackup: true);
+        Save(StorePath, s, keepBackup: true, throwOnError: throwOnError);
     }
 
     /// <summary>Arşiv MaxArchive'ı aşarsa en eski arşiv kayıtları arsiv-tasma.jsonl dosyasına eklenir (silinmez).</summary>
@@ -371,7 +371,7 @@ public static class Storage
         catch { return null; }
     }
 
-    static void Save<T>(string path, T obj, bool keepBackup)
+    static void Save<T>(string path, T obj, bool keepBackup, bool throwOnError = false)
     {
         if (ReadOnly) return;
         try
@@ -382,6 +382,6 @@ public static class Storage
             if (keepBackup && File.Exists(path)) File.Copy(path, path + ".bak", true);
             File.Move(tmp, path, true);
         }
-        catch { }
+        catch when (!throwOnError) { }
     }
 }

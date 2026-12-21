@@ -47,6 +47,7 @@ public sealed class MainForm : Form
     ContextMenuStrip lvMenu = null!;
     ToolStripMenuItem miRename = null!;
     Button bProtect = null!, bSaveNow = null!, bRestore = null!, bPreviewNow = null!;
+    Button bExportProfiles = null!, bImportProfiles = null!;
     Label hSettings = null!, lMode = null!, lLang = null!;
     Button bContact = null!, bArchive = null!, bCheckUpd = null!, bWhatsNew = null!, bOnboard = null!;
     Label hLook = null!, lLookDesc = null!, hCrash = null!, lCrash = null!, hAbout = null!, lAbout = null!;
@@ -564,6 +565,13 @@ public sealed class MainForm : Form
             if (f.Changed) RefreshProfiles();
         };
         fset.Controls.Add(bArchive);
+        var backups = new FlowLayoutPanel { AutoSize = true, WrapContents = true, BackColor = Theme.Card, Margin = Padding.Empty };
+        bExportProfiles = Theme.ActionButton("", Btn.Secondary);
+        bImportProfiles = Theme.ActionButton("", Btn.Secondary);
+        bExportProfiles.Click += (_, _) => ExportProfiles();
+        bImportProfiles.Click += (_, _) => ImportProfiles();
+        backups.Controls.AddRange(new Control[] { bExportProfiles, bImportProfiles });
+        fset.Controls.Add(backups);
 
         // Kullanım Limitleri
         lUsageH = Section(sFont);
@@ -738,6 +746,8 @@ public sealed class MainForm : Form
         lScreensH.Text = Lang.T("screens");
         bSaveNow.Text = Lang.T("save_now");
         bRestore.Text = Lang.T("restore_now");
+        bExportProfiles.Text = Lang.T("profiles_export");
+        bImportProfiles.Text = Lang.T("profiles_import");
         bPreviewNow.Text = "🖥  " + Lang.T("preview_now");
         hSettings.Text = Lang.T("settings_hdr");
         lMode.Text = Lang.T("mode");
@@ -883,6 +893,33 @@ public sealed class MainForm : Form
     }
 
     string? SelectedSnap() => lv.SelectedItems.Count > 0 ? lv.SelectedItems[0].Tag as string : null;
+
+    void ExportProfiles()
+    {
+        using var picker = new SaveFileDialog { Filter = "JSON (*.json)|*.json", FileName = "desktop-layout-profiles.json" };
+        if (picker.ShowDialog(this) != DialogResult.OK) return;
+        try { File.WriteAllText(picker.FileName, Storage.Serialize(store)); }
+        catch (Exception ex) { OnLog("log_err", new object[] { ex.Message }); }
+    }
+
+    void ImportProfiles()
+    {
+        using var picker = new OpenFileDialog { Filter = "JSON (*.json)|*.json" };
+        if (picker.ShowDialog(this) != DialogResult.OK || syncing || shot) return;
+        try
+        {
+            var imported = Storage.Deserialize(File.ReadAllText(picker.FileName));
+            if (imported == null || (imported.Displays.Count == 0 && imported.Archive.Count == 0))
+                throw new InvalidDataException(Lang.T("profiles_invalid"));
+            var merged = SyncMerge.Merge(store, imported);
+            Storage.SaveStore(merged, throwOnError: true);
+            store.Displays = merged.Displays;
+            store.Archive = merged.Archive;
+            RefreshInfo();
+            OnLog("profiles_imported", Array.Empty<object>());
+        }
+        catch (Exception ex) { OnLog("log_err", new object[] { ex.Message }); }
+    }
 
     void RestoreSelected()
     {
