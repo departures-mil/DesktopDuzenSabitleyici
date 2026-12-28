@@ -19,15 +19,14 @@ internal sealed class WindowFind : Form
     internal WindowFind(Form target)
     {
         this.target = target;
-        var words = Lang.Current switch
+        empty = Lang.Current switch
         {
-            "en" => ("Find in window", "No matches"),
-            "ar" => ("بحث في النافذة", "لا توجد نتائج"),
-            _ => ("Pencerede bul", "Sonuç yok")
+            "en" => "No matches",
+            "ar" => "لا توجد نتائج",
+            _ => "Sonuç yok"
         };
         comparison = CultureInfo.GetCultureInfo(Lang.Current).CompareInfo;
-        Text = words.Item1;
-        empty = words.Item2;
+        Text = Lang.T("window_find");
         query.AccessibleName = Text;
         results.AccessibleName = Text;
         StartPosition = FormStartPosition.CenterParent;
@@ -35,7 +34,11 @@ internal sealed class WindowFind : Form
         MinimizeBox = false;
         MaximizeBox = false;
         ClientSize = new Size(440, 265);
-        RightToLeft = target.RightToLeft;
+        Theme.Dialog(this);
+        query.BackColor = results.BackColor = Theme.Input;
+        query.ForeColor = results.ForeColor = Theme.Text;
+        Theme.DarkScroll(query);
+        Theme.DarkScroll(results);
         Controls.Add(results);
         Controls.Add(query);
         Controls.Add(count);

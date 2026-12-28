@@ -25,15 +25,17 @@ public sealed class Announcements
     readonly Form owner;
     Button bell;
     readonly Action? update;
+    readonly Func<bool> showButton, canShowDialog;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 30 * 60 * 1000 };
     List<JsonObject> list = new();
     List<string> seen = new();
     bool showing;
 
-    public Announcements(Form owner, Button bell, Action? update)
+    public Announcements(Form owner, Button bell, Action? update, Func<bool> showButton, Func<bool> canShowDialog)
     {
         this.owner = owner; this.bell = bell; this.update = update;
-        bell.Visible = false;
+        this.showButton = showButton;
+        this.canShowDialog = canShowDialog;
         bell.Click += (_, _) => ShowList();
         try { if (File.Exists(SeenPath)) seen = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(SeenPath)) ?? new(); } catch { }
         try { if (File.Exists(CachePath)) Apply(JsonNode.Parse(File.ReadAllText(CachePath)) as JsonArray, false); } catch { }
@@ -122,17 +124,17 @@ public sealed class Announcements
         try { Directory.CreateDirectory(Storage.Dir); File.WriteAllText(SeenPath, JsonSerializer.Serialize(seen)); } catch { }
     }
 
-    void UpdateBell()
+    public void UpdateBell()
     {
         int n = list.Count(d => !seen.Contains(d["id"]!.ToString()));
         bell.Text = n > 0 ? $"🔔{n}" : "🔔";
         bell.ForeColor = n > 0 ? Theme.Warn : Theme.Text;
-        bell.Visible = list.Count > 0;
+        bell.Visible = showButton();
     }
 
-    void ShowNext()
+    public void ShowNext()
     {
-        if (showing) return;
+        if (showing || !canShowDialog()) return;
         var d = list.AsEnumerable().Reverse().FirstOrDefault(x => !seen.Contains(x["id"]!.ToString()));
         if (d is null) return;
         showing = true;

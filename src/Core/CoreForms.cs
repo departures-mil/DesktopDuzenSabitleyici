@@ -7,6 +7,7 @@ public static class News
 {
     public static readonly (string v, string tr, string en, string ar)[] Items =
     {
+        ("1.2.7", "Falcon Ofis üst şeridindeki düğmeleri Ayarlar → Üst şerit bölümünden ayrı ayrı gösterin veya gizleyin. Arka plan güncellemesinden sonra pencere odağı almadan önceki görünürlük durumuna döner.", "Show or hide individual Falcon Office toolbar buttons in Settings → Toolbar. After a background update, the window returns to its prior visibility without taking focus.", "أظهر أو أخفِ أزرار شريط أدوات فالكون أوفيس بشكل مستقل من الإعدادات ← شريط الأدوات. بعد التحديث في الخلفية، تعود النافذة إلى حالة ظهورها السابقة من دون أخذ التركيز."),
         ("1.2.6", "Ekran geçişi yedeğini tek tıkla geri alın. QHD ve çift ekran düzenlerini deneyin, düzenleyin ve onaylayıp sabitleyin.", "Undo a display transition in one click. Simulate, edit and pin QHD and dual-display layouts.", "تراجع عن انتقال الشاشة بنقرة واحدة. حاكِ تخطيطات QHD والشاشتين وعدّلها وثبّتها."),
         ("1.2.5", "Yeni sürüm bulunduğunda açılışta güncelleme veya erteleme seçeneği gösterilir.", "Choose to install or defer a new update at startup.", "اختر تثبيت التحديث الجديد أو تأجيله عند بدء التشغيل."),
         ("1.2.4", "Simge profillerini yedekleyip içe aktarın.", "Back up and import icon profiles.", "انسخ ملفات تعريف الأيقونات احتياطياً واستوردها."),

@@ -312,6 +312,7 @@ public sealed class Settings
     public string? TokenEnc { get; set; }
     public string? GistId { get; set; }
     public bool TrayHintShown { get; set; }
+    public HashSet<string>? HiddenToolbarButtons { get; set; }
 
     // ---- ortak çekirdek (v1.1.0) ----
     /// <summary>Renk şeması: falcon (varsayılan) | klasik (v1.0.x görünümü) | zumrut | gunbatimi | mor | okyanus | grafit | yuksek-kontrast</summary>

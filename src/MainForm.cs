@@ -35,6 +35,7 @@ public sealed class MainForm : Form
     UpdateInfo? update;
     readonly UpdatePromptSession updatePrompt = new();
     readonly bool updatedStartup, startMinimized;
+    bool showingWithoutActivation;
     bool waitingForActivation, checkingUpdate;
 
     async Task PromptForUpdate()
@@ -45,24 +46,39 @@ public sealed class MainForm : Form
         if (ShowUpdatePrompt(latest)) await AutoInstall(latest);
     }
 
-    bool ShowUpdatePrompt(UpdateInfo latest, Action<TaskDialogButton, TaskDialogButton>? onCreated = null)
+    bool ShowUpdatePrompt(UpdateInfo latest, Action<Button, Button>? onShown = null)
     {
-        var apply = new TaskDialogButton(Lang.T("update_now"));
-        var later = new TaskDialogButton(Lang.T("update_later"));
-        var page = new TaskDialogPage {
-            Caption = Lang.T("app_title"),
-            Heading = CoreStrings.T1("fc.update.avail", "v", latest.Version.ToString(3)),
-            Buttons = { apply, later }, DefaultButton = later, AllowCancel = true
+        using var dialog = new Form
+        {
+            Text = Lang.T("app_title"), Icon = Theme.AppIcon(), FormBorderStyle = FormBorderStyle.FixedDialog,
+            ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false, StartPosition = FormStartPosition.CenterParent,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(D(16))
         };
-        if (onCreated != null) page.Created += (_, _) => BeginInvoke(() => onCreated(apply, later));
-        return TaskDialog.ShowDialog(this, page) == apply;
+        Theme.Dialog(dialog);
+        var body = FormKit.Row();
+        body.FlowDirection = FlowDirection.TopDown;
+        body.WrapContents = false;
+        body.Dock = DockStyle.Fill;
+        body.Controls.Add(FormKit.Wrap(CoreStrings.T1("fc.update.avail", "v", latest.Version.ToString(3)), D(310), 12f, Theme.Text));
+        var actions = FormKit.Row();
+        var apply = FormKit.B(Lang.T("update_now"), Btn.Primary, () => dialog.DialogResult = DialogResult.OK);
+        var later = FormKit.B(Lang.T("update_later"), Btn.Secondary, () => dialog.DialogResult = DialogResult.Cancel);
+        actions.Controls.AddRange(new Control[] { apply, later });
+        body.Controls.Add(actions);
+        dialog.Controls.Add(body);
+        dialog.AcceptButton = dialog.CancelButton = later;
+        dialog.ActiveControl = later;
+        if (onShown != null) dialog.Shown += (_, _) => dialog.BeginInvoke(() => onShown(apply, later));
+        return dialog.ShowDialog(this) == DialogResult.OK;
     }
     bool updating;
     int manualUpdateGeneration;
+    readonly List<(string Id, Button Button)> toolbarButtons = new();
 
     // UI
     Panel titleBar = null!; Label titleLbl = null!; PictureBox logo = null!;
     Button bUpdate = null!, bSync = null!, bMin = null!, bHalf = null!, bFull = null!, bClose = null!, bTheme = null!, bLang = null!;
+    Button bSettings = null!, bSearch = null!, bLinks = null!;
     TableLayoutPanel content = null!;
     Label hStatus = null!, lStatus = null!, lHow = null!, lScreensH = null!, lScreens = null!, lIcons = null!, lSave = null!, lRestore = null!;
     Label lProfile = null!, lArr = null!;
@@ -93,7 +109,7 @@ public sealed class MainForm : Form
     ListBox lb = null!;
     ContextMenuStrip trayMenu = null!;
     FlowLayoutPanel statusFlow = null!, settingsFlow = null!;
-    ToolStripMenuItem miOpen = null!, miSave = null!, miRestore = null!, miExit = null!;
+    ToolStripMenuItem miOpen = null!, miSettings = null!, miSave = null!, miRestore = null!, miExit = null!;
 
     int D(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
@@ -101,10 +117,11 @@ public sealed class MainForm : Form
     {
         if (keys == (Keys.Control | Keys.F))
         {
-            using var finder = new WindowFind(this);
-            finder.ShowDialog(this);
+            ShowSearch();
             return true;
         }
+        if (keys == (Keys.Control | Keys.Oemcomma)) { ShowSettings(); return true; }
+        if (keys == Keys.F11) { ToggleFull(); return true; }
         return base.ProcessCmdKey(ref msg, keys);
     }
 
@@ -128,7 +145,11 @@ public sealed class MainForm : Form
         StartPosition = FormStartPosition.Manual;
         Icon = Theme.AppIcon();
         DoubleBuffered = true;
-        MinimumSize = new Size(D(780), D(540));
+        if (startMinimized && !startHidden)
+        {
+            Bounds = Screen.FromPoint(Cursor.Position).Bounds;
+            WindowState = FormWindowState.Minimized;
+        }
         StyleForm();
 
         BuildUI();
@@ -180,6 +201,7 @@ public sealed class MainForm : Form
                 BeginInvoke(Intro);
             }
             BeginInvoke(async () => await PromptForUpdate());
+            BeginInvoke(announcements.ShowNext);
         };
         updateTimer.Tick += async (_, _) => await CheckUpdateSilently();
         autoSyncTimer.Tick += async (_, _) => await AutoSync();
@@ -200,7 +222,8 @@ public sealed class MainForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.Style |= 0x20000; // WS_MINIMIZEBOX: taskbar click minimizes / restores
+            cp.Style |= 0xA0000; // WS_MINIMIZEBOX | WS_SYSMENU: taskbar and system menu
+            if (showingWithoutActivation) cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
             return cp;
         }
     }
@@ -212,7 +235,25 @@ public sealed class MainForm : Form
             CreateHandle();
             value = false;
         }
-        base.SetVisibleCore(value);
+        if (!value || Visible || !waitingForActivation)
+        {
+            base.SetVisibleCore(value);
+            return;
+        }
+
+        // WinForms uses SW_SHOWMINIMIZED ahead of ShowWithoutActivation.
+        // Block native startup activation, then let mouse and taskbar activation work normally.
+        showingWithoutActivation = true;
+        try
+        {
+            if (IsHandleCreated) UpdateStyles();
+            base.SetVisibleCore(value);
+        }
+        finally
+        {
+            showingWithoutActivation = false;
+            if (IsHandleCreated) UpdateStyles();
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -247,15 +288,15 @@ public sealed class MainForm : Form
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        ApplyFull();
-        if (startMinimized) WindowState = FormWindowState.Minimized;
+        if (!startMinimized) ApplyFull();
     }
 
     /// <summary>Tam ekran (her açılışta): ekranın tamamı.</summary>
     void ApplyFull()
     {
         winMode = WinMode.Full;
-        WindowState = FormWindowState.Normal;
+        if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
+        MinimumSize = Size.Empty;
         Padding = Padding.Empty;
         Bounds = shot ? new Rectangle(0, 0, D(1600), D(940)) : Screen.FromPoint(Cursor.Position).Bounds;
         UpdateHalfGlyph();
@@ -265,7 +306,7 @@ public sealed class MainForm : Form
     void ApplyMax()
     {
         winMode = WinMode.Max;
-        WindowState = FormWindowState.Normal;
+        MinimumSize = Size.Empty;
         Padding = Padding.Empty;
         Bounds = Screen.FromControl(this).WorkingArea;
         UpdateHalfGlyph();
@@ -276,10 +317,11 @@ public sealed class MainForm : Form
     void ApplyHalf()
     {
         winMode = WinMode.Half;
-        WindowState = FormWindowState.Normal;
         Padding = new Padding(D(5)); // free edge so the window can be resized with the mouse
         var wa = Screen.FromControl(this).WorkingArea;
-        int w = Math.Max(MinimumSize.Width, wa.Width * 3 / 5), h = Math.Max(MinimumSize.Height, wa.Height * 7 / 10);
+        MinimumSize = new Size(Math.Min(D(320), wa.Width), Math.Min(D(320), wa.Height));
+        int w = Math.Clamp(wa.Width * 3 / 5, Math.Min(D(780), wa.Width), wa.Width);
+        int h = Math.Clamp(wa.Height * 7 / 10, Math.Min(D(540), wa.Height), wa.Height);
         Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
         UpdateHalfGlyph();
     }
@@ -290,9 +332,9 @@ public sealed class MainForm : Form
     {
         if (bHalf == null) return;
         bHalf.Text = half ? Theme.GMax : Theme.GRestore;
-        tips.SetToolTip(bHalf, CoreStrings.T(half ? "fc.win.restore" : "fc.win.half"));
+        ToolbarLabel(bHalf, CoreStrings.T(half ? "fc.win.restore" : "fc.win.half"));
         bFull.Text = winMode == WinMode.Full ? Theme.GBackFull : Theme.GFull;
-        tips.SetToolTip(bFull, CoreStrings.T("fc.win.fullscreen"));
+        ToolbarLabel(bFull, CoreStrings.T("fc.win.fullscreen"));
     }
 
     protected override void WndProc(ref Message m)
@@ -334,7 +376,11 @@ public sealed class MainForm : Form
     void ShowMain()
     {
         startHidden = false;
-        if (!Visible) { Show(); if (!half) ApplyFull(); }
+        if (!Visible)
+        {
+            ApplyFull();
+            Show();
+        }
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
         BringToFront();
@@ -383,20 +429,73 @@ public sealed class MainForm : Form
 
     // ---------------- UI construction ----------------
 
-    Button WinButton(string glyph, Action click, bool danger = false)
+    Button WinButton(string id, string glyph, string label, Action click, bool danger = false)
     {
         var b = new Button
         {
-            Text = glyph, Font = Fonts.Icon(10f), Width = D(50), Height = D(46),
+            Name = id, Text = glyph, Font = Fonts.Icon(10f), Width = D(44), Height = D(46),
             FlatStyle = FlatStyle.Flat, ForeColor = Theme.Text, BackColor = Theme.TitleBg,
-            Margin = Padding.Empty, TabStop = false, Cursor = Cursors.Hand, UseVisualStyleBackColor = false,
+            Margin = Padding.Empty, Cursor = Cursors.Hand, UseVisualStyleBackColor = false,
+            Visible = ToolbarEnabled(id),
         };
         b.FlatAppearance.BorderSize = 0;
         b.FlatAppearance.MouseOverBackColor = danger ? Color.FromArgb(232, 17, 35) : Theme.Hover;
         b.FlatAppearance.MouseDownBackColor = danger ? Color.FromArgb(200, 15, 30) : Look.Tok("active-line", Theme.TitleBg);
         if (danger) { b.MouseEnter += (_, _) => b.ForeColor = Color.White; b.MouseLeave += (_, _) => b.ForeColor = Theme.Text; }
         b.Click += (_, _) => click();
+        ToolbarLabel(b, label);
+        toolbarButtons.Add((id, b));
         return b;
+    }
+
+    bool ToolbarEnabled(string id) => settings.HiddenToolbarButtons?.Contains(id) != true;
+
+    void ToolbarLabel(Button b, string label)
+    {
+        b.AccessibleName = label;
+        tips.SetToolTip(b, label);
+    }
+
+    void ShowSettings()
+    {
+        settingsFlow.AutoScrollPosition = Point.Empty;
+        cAuto.Focus();
+    }
+
+    void ShowSearch()
+    {
+        using var finder = new WindowFind(this);
+        finder.ShowDialog(this);
+    }
+
+    void ShowContact()
+    {
+        using var form = new ContactForm();
+        form.ShowDialog(this);
+    }
+
+    void AddToolbarSettings(FlowLayoutPanel parent)
+    {
+        var heading = Section(Theme.F(11.5f, true));
+        heading.Text = Lang.T("toolbar");
+        parent.Controls.Add(heading);
+        var options = FormKit.Row();
+        options.Margin = Padding.Empty;
+        foreach (var (id, button) in toolbarButtons)
+        {
+            var toggle = new CheckBox { Name = id, AutoSize = true, Text = button.AccessibleName, Checked = ToolbarEnabled(id) };
+            toggle.CheckedChanged += (_, _) =>
+            {
+                var hidden = settings.HiddenToolbarButtons ??= new();
+                if (toggle.Checked) hidden.Remove(id); else hidden.Add(id);
+                button.Visible = toggle.Checked;
+                if (button == bAgentTop) UpdateAgentButton();
+                if (button == bBell) announcements.UpdateBell();
+                Storage.SaveSettings(settings);
+            };
+            options.Controls.Add(toggle);
+        }
+        parent.Controls.Add(options);
     }
 
     static Label L(Font? f = null, Color? c = null) => new()
@@ -441,32 +540,34 @@ public sealed class MainForm : Form
         var hFont = Theme.F(13f, true);
         var sFont = Theme.F(10f, true);
 
-        // ---- üst çubuk: sağ üstte (soldan sağa) 🔔 · Eşitle · Güncelle · tema · dil | Küçült · Orta · Tam ekran · Kapat ----
+        toolbarButtons.Clear();
         titleBar = new Panel { Dock = DockStyle.Top, Height = D(46), BackColor = Theme.TitleBg };
         var btns = new FlowLayoutPanel
         {
-            Dock = DockStyle.Right, FlowDirection = FlowDirection.RightToLeft, WrapContents = false,
-            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Theme.TitleBg,
-            Margin = Padding.Empty, Padding = Padding.Empty,
+            Dock = DockStyle.Right, FlowDirection = FlowDirection.RightToLeft, BackColor = Theme.TitleBg,
         };
-        bClose = WinButton(Theme.GClose, () => Close(), danger: true);
-        bFull = WinButton(Theme.GFull, ToggleFull);
-        bHalf = WinButton(Theme.GRestore, ToggleHalf);
-        bMin = WinButton(Theme.GMin, () => WindowState = FormWindowState.Minimized);
-        var sep = new Panel { Width = Math.Max(1, D(1)), Height = D(22), Margin = new Padding(D(6), D(12), D(6), 0), BackColor = Look.Tok("border-strong", Theme.TitleBg) };
-        bLang = WinButton(LangCode(), ShowLangMenu);
+        bClose = WinButton("close", Theme.GClose, Lang.T("tt_close"), Close, danger: true);
+        bFull = WinButton("fullscreen", Theme.GFull, CoreStrings.T("fc.win.fullscreen"), ToggleFull);
+        bMin = WinButton("minimize", Theme.GMin, CoreStrings.T("fc.win.minimize"), () => WindowState = FormWindowState.Minimized);
+        bSettings = WinButton("settings", "\uE713", Lang.T("settings_hdr"), ShowSettings);
+        bUpdate = WinButton("update", Theme.GDownload, CoreStrings.T("fc.update"), UpdateClicked);
+        bHalf = WinButton("half", Theme.GRestore, CoreStrings.T("fc.win.half"), ToggleHalf);
+        bSearch = WinButton("search", "\uE721", Lang.T("window_find"), ShowSearch);
+        bSync = WinButton("sync", Theme.GSync, Lang.T("tt_sync"), async () => await SyncClicked());
+        bLinks = WinButton("contact", "\uE715", CoreStrings.T("fc.contact.title"), ShowContact);
+        bLang = WinButton("language", LangCode(), CoreStrings.T("fc.lang"), ShowLangMenu);
         bLang.Font = Theme.F(9.5f, true);
-        bTheme = WinButton(Look.IsDark ? Theme.GMoon : Theme.GSun, ToggleTheme);
-        bSync = WinButton(Theme.GSync, async () => await SyncClicked());
-        bUpdate = WinButton(Theme.GDownload, UpdateClicked);
-        bBell = WinButton("🔔", () => { });
-        bAgentTop = WinButton("✦", () => agent?.ShowPanel(this));
+        bTheme = WinButton("theme", Look.IsDark ? Theme.GMoon : Theme.GSun, CoreStrings.T("fc.theme.toggle"), ToggleTheme);
+        bBell = WinButton("announcements", "🔔", CoreStrings.T("fc.ann.title"), () => { });
+        bAgentTop = WinButton("assistant", "✦", Lang.T("agent_title"), () => agent?.ShowPanel(this));
         bAgentTop.AutoSize = true;
         bAgentTop.Tag = "fcAgent";
         bBell.Font = new Font("Segoe UI Emoji", 10f);
         bBell.AutoSize = true;
-        btns.Controls.AddRange(new Control[] { bClose, bFull, bHalf, bMin, sep, bLang, bTheme, bUpdate, bSync, bBell, bAgentTop });
-        if (announcements == null) announcements = new Announcements(this, bBell, UpdateClicked);
+        btns.Controls.AddRange(toolbarButtons.Select(item => item.Button).ToArray());
+        if (announcements == null)
+            announcements = new Announcements(this, bBell, UpdateClicked, () => ToolbarEnabled("announcements"),
+                () => !waitingForActivation && Visible && WindowState != FormWindowState.Minimized && ActiveForm == this);
         else announcements.Rebind(bBell);
 
         logo = new PictureBox
@@ -476,13 +577,25 @@ public sealed class MainForm : Form
         };
         titleLbl = new Label
         {
-            AutoSize = true, Left = D(48), Top = D(12), Font = Theme.F(11f, true),
+            AutoEllipsis = true, Left = D(48), Height = D(46), TextAlign = ContentAlignment.MiddleLeft, Font = Theme.F(11f, true),
             ForeColor = Theme.Text, BackColor = Theme.TitleBg,
         };
         titleBar.Controls.Add(btns);
         titleBar.Controls.Add(logo);
         titleBar.Controls.Add(titleLbl);
         titleBar.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Look.Tok("border", Theme.TitleBg) }); // son eklenen önce yerleşir: tam genişlik
+        void SizeToolbar()
+        {
+            int width = Math.Min(titleBar.ClientSize.Width, btns.Controls.Cast<Control>().Where(c => c.Visible).Sum(c => c.Width));
+            if (btns.Width != width) btns.Width = width;
+            int height = Math.Max(D(46), btns.GetPreferredSize(new Size(width, 0)).Height) + 1;
+            if (titleBar.Height != height) titleBar.Height = height;
+            int brandWidth = titleBar.ClientSize.Width - width;
+            logo.Visible = brandWidth >= titleLbl.Left;
+            titleLbl.Width = Math.Max(0, brandWidth - titleLbl.Left);
+        }
+        titleBar.SizeChanged += (_, _) => SizeToolbar();
+        btns.Layout += (_, _) => SizeToolbar();
         titleBar.MouseDown += DragWindow;
         titleLbl.MouseDown += DragWindow;
         logo.MouseDown += DragWindow;
@@ -588,6 +701,7 @@ public sealed class MainForm : Form
         fset.Controls.Add(hLook);
         fset.Controls.Add(lLookDesc);
         OnboardingForm.AddLookControls(fset, D(520), SetLook);
+        AddToolbarSettings(fset);
         lLang = Section(sFont);
         lLang.Margin = new Padding(0, D(10), 0, D(2));
         cLang = Theme.Combo();
@@ -667,7 +781,7 @@ public sealed class MainForm : Form
         // Admin ile iletişim — Ayarlar'ın EN SONUNDA
         bContact = Theme.ActionButton("", Btn.Primary);
         bContact.Margin = new Padding(0, D(16), 0, D(8));
-        bContact.Click += (_, _) => { using var f = new ContactForm(); f.ShowDialog(this); };
+        bContact.Click += (_, _) => ShowContact();
         fset.Controls.Add(bContact);
 
         // profiles card
@@ -767,14 +881,16 @@ public sealed class MainForm : Form
 
         Controls.Add(content);
         Controls.Add(titleBar);
+        SizeToolbar();
 
         // tray menu
         trayMenu = new ContextMenuStrip();
         miOpen = new ToolStripMenuItem("", null, (_, _) => ShowMain());
+        miSettings = new ToolStripMenuItem("", null, (_, _) => { ShowMain(); ShowSettings(); });
         miSave = new ToolStripMenuItem("", null, (_, _) => guard.SaveNow("manual"));
         miRestore = new ToolStripMenuItem("", null, (_, _) => guard.RestoreNow());
         miExit = new ToolStripMenuItem("", null, (_, _) => ExitApp());
-        trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, new ToolStripSeparator(), miSave, miRestore, new ToolStripSeparator(), miExit });
+        trayMenu.Items.AddRange(new ToolStripItem[] { miOpen, miSettings, new ToolStripSeparator(), miSave, miRestore, new ToolStripSeparator(), miExit });
     }
 
     void FitColumns()
@@ -851,6 +967,7 @@ public sealed class MainForm : Form
         preview.EmptyText = Lang.T("log_noLayout");
         tips.SetToolTip(preview, Lang.T("pv_side_tt"));
         miOpen.Text = Lang.T("tray_open");
+        miSettings.Text = Lang.T("settings_hdr");
         miSave.Text = Lang.T("save_now");
         miRestore.Text = Lang.T("restore_now");
         miExit.Text = Lang.T("tray_exit");
@@ -860,6 +977,8 @@ public sealed class MainForm : Form
         tips.SetToolTip(bClose, Lang.T("tt_close"));
         tips.SetToolTip(bTheme, CoreStrings.T("fc.theme.toggle"));
         tips.SetToolTip(bLang, CoreStrings.T("fc.lang"));
+        tips.SetToolTip(bSettings, Lang.T("settings_hdr") + " (Ctrl+,)");
+        tips.SetToolTip(bSearch, Lang.T("window_find") + " (Ctrl+F)");
         tips.SetToolTip(bDel, Lang.T("tt_delete"));
         UpdateHalfGlyph();
         UpdateUpdateButton();
@@ -1078,7 +1197,8 @@ public sealed class MainForm : Form
         if (bAgent == null || bAgentTop == null) return;
         bAgent.Text = "✦ " + (agent?.T("title") ?? Lang.T("agent_title"));
         bAgentTop.Text = agent?.ButtonText ?? "✦";
-        bAgentTop.Visible = agent != null && agent.On && agent.Panel;
+        bAgentTop.Visible = ToolbarEnabled("assistant");
+        bAgentTop.Enabled = agent != null && agent.On && agent.Panel;
     }
 
     void UpdateUpdateButton()
@@ -1091,16 +1211,16 @@ public sealed class MainForm : Form
             bUpdate.Width = TextRenderer.MeasureText(bUpdate.Text, bUpdate.Font).Width + D(16);
             bUpdate.ForeColor = Look.Tok("ok-text", Theme.TitleBg);
             bUpdate.BackColor = Look.Tok("ok-soft", Theme.TitleBg);
-            tips.SetToolTip(bUpdate, CoreStrings.T1("fc.update.avail", "v", update.Version.ToString(3)) + " — " + CoreStrings.T("fc.update.press"));
+            ToolbarLabel(bUpdate, CoreStrings.T1("fc.update.avail", "v", update.Version.ToString(3)) + " — " + CoreStrings.T("fc.update.press"));
         }
         else
         {
             bUpdate.Text = Theme.GDownload;
             if (bUpdate.Tag is true) { bUpdate.Tag = null; bUpdate.Font = Fonts.Icon(10f); }
-            bUpdate.Width = D(50);
+            bUpdate.Width = D(44);
             bUpdate.ForeColor = Theme.Text;
             bUpdate.BackColor = Theme.TitleBg;
-            tips.SetToolTip(bUpdate, CoreStrings.T("fc.update"));
+            ToolbarLabel(bUpdate, CoreStrings.T("fc.update"));
         }
     }
 

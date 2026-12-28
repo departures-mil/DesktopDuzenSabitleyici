@@ -1,5 +1,5 @@
 {
-  "tr": "Ekran geçişi yedeğini tek tıkla geri alın. QHD ve çift ekran düzenlerini deneyin, düzenleyin ve onaylayıp sabitleyin.",
-  "en": "Undo a display transition in one click. Simulate, edit and pin QHD and dual-display layouts.",
-  "ar": "تراجع عن انتقال الشاشة بنقرة واحدة. حاكِ تخطيطات QHD والشاشتين وعدّلها وثبّتها."
+  "tr": "Falcon Ofis üst şeridindeki düğmeleri Ayarlar → Üst şerit bölümünden ayrı ayrı gösterin veya gizleyin. Arka plan güncellemesinden sonra pencere odağı almadan önceki görünürlük durumuna döner.",
+  "en": "Show or hide individual Falcon Office toolbar buttons in Settings → Toolbar. After a background update, the window returns to its prior visibility without taking focus.",
+  "ar": "أظهر أو أخفِ أزرار شريط أدوات فالكون أوفيس بشكل مستقل من الإعدادات ← شريط الأدوات. بعد التحديث في الخلفية، تعود النافذة إلى حالة ظهورها السابقة من دون أخذ التركيز."
 }

@@ -32,6 +32,8 @@ public static class Lang
                             "Arrange your icons the way you like; the app saves the layout by itself. When the display, resolution or scaling changes, it brings the layout back within seconds.",
                             "رتّب الأيقونات كما تريد، وسيحفظ التطبيق الترتيب تلقائياً. عند تغيّر الشاشة أو الدقة أو التحجيم يعيد الترتيب خلال ثوانٍ."),
         ["settings_hdr"] = ("Ayarlar", "Settings", "الإعدادات"),
+        ["toolbar"] = ("Üst şerit", "Toolbar", "شريط الأدوات"),
+        ["window_find"] = ("Pencerede bul", "Find in window", "بحث في النافذة"),
         ["mode"] = ("Ekran değişince:", "When the display changes:", "عند تغيّر الشاشة:"),
         ["mode_prop"] = ("Oransal — aynı düzeni yeni ekrana orantılı taşı", "Proportional — scale the same layout to the new screen", "نسبي — انقل الترتيب نفسه بشكل متناسب إلى الشاشة الجديدة"),
         ["mode_prof"] = ("Ekran başına profil — her ekranın kendi düzenini hatırla", "Per-display profile — remember each screen's own layout", "ملف لكل شاشة — تذكّر ترتيب كل شاشة على حدة"),
