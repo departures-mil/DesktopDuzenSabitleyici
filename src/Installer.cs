@@ -126,6 +126,7 @@ public static class Installer
         {
             foreach (var p in store.Displays.Values) foreach (var s in p.History) Fix(s);
             foreach (var a in store.Archive) Fix(a.Snap);
+            Fix(store.UndoLayout?.Latest);
         }
         catch { }
         return changed;

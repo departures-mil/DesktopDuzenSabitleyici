@@ -76,7 +76,7 @@ Section "Install"
   retry:
   File "/oname=${EXENAME}" "${EXE}"
   ${If} ${Errors}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(Locked)" IDRETRY retry
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(Locked)" /SD IDCANCEL IDRETRY retry
     Abort
   ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -104,6 +104,7 @@ Section "Install"
   CreateShortcut "$DESKTOP\${LNK}" "$INSTDIR\${EXENAME}" "" "$INSTDIR\${EXENAME}" 0
 
   ; tek tık: kurulumdan sonra program açılır
+  IfSilent +2
   Exec '"$INSTDIR\${EXENAME}"'
 SectionEnd
 

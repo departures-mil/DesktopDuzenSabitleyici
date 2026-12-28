@@ -13,18 +13,34 @@ public static class LayoutEngine
     public static (Profile p, Snapshot s, SourceKind kind)? Choose(IEnumerable<Profile> all, string key, List<MonitorInfo> mons,
         string? previousKey = null)
     {
-        var list = all.Where(p => p.Latest is { Icons.Count: > 0 }).ToList();
+        var list = all.Where(p => p.Preferred is { Icons.Count: > 0 }).ToList();
         var exact = list.FirstOrDefault(p => p.Key == key);
-        if (exact != null) return (exact, exact.Latest!, SourceKind.Exact);
-        var previous = list.FirstOrDefault(p => p.Key == previousKey && p.Latest!.Source != "old");
-        if (previous != null)
-            return (previous, previous.Latest!, SameScreens(previous, mons) ? SourceKind.SameScreens : SourceKind.Nearest);
-        var same = list.Where(p => SameScreens(p, mons)).OrderByDescending(p => p.Latest!.SavedUtc).FirstOrDefault();
-        if (same != null) return (same, same.Latest!, SourceKind.SameScreens);
-        var near = list.OrderByDescending(p => Similarity(p, mons))
-            .ThenByDescending(p => p.Latest!.SavedUtc).FirstOrDefault();
-        return near == null ? null : (near, near.Latest!, SourceKind.Nearest);
+        if (exact != null) return (exact, exact.Preferred!, SourceKind.Exact);
+        var same = list.Where(p => ModelMatches(p, mons) > 0)
+            .OrderByDescending(p => ModelMatches(p, mons))
+            .ThenBy(p => Math.Abs(MonitorsOf(p).Count - mons.Count))
+            .ThenByDescending(p => p.Pinned != null)
+            .ThenByDescending(p => !string.IsNullOrWhiteSpace(p.Name))
+            .ThenByDescending(p => Similarity(p, mons))
+            .ThenByDescending(p => p.Preferred!.SavedUtc)
+            .ThenBy(p => p.Key, StringComparer.Ordinal).FirstOrDefault();
+        if (same != null) return (same, same.Preferred!, SourceKind.SameScreens);
+        var near = list.OrderByDescending(p => p.Key == previousKey)
+            .ThenByDescending(p => Similarity(p, mons))
+            .ThenByDescending(p => p.Preferred!.SavedUtc)
+            .ThenBy(p => p.Key, StringComparer.Ordinal).FirstOrDefault();
+        return near == null ? null : (near, near.Preferred!, SourceKind.Nearest);
     }
+
+    static List<MonitorRec> MonitorsOf(Profile p) =>
+        p.Monitors.Count > 0 ? p.Monitors : StoreData.MonitorsFromKey(p.Key);
+
+    static int ModelMatches(Profile p, List<MonitorInfo> mons) =>
+        MonitorsOf(p).GroupBy(m => m.Model, StringComparer.OrdinalIgnoreCase)
+            .Sum(g => Math.Min(g.Count(), mons.Count(m => SameModel(m.Model, g.Key))));
+
+    static bool SameModel(string a, string b) =>
+        a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Kayıtlı ekran düzeninin şimdiki ekranlara benzerlik puanı (yüksek = daha benzer).</summary>
     public static double Similarity(Profile p, List<MonitorInfo> mons)
@@ -38,7 +54,7 @@ public static class LayoutEngine
             foreach (var r in src)
             {
                 double sc = 0;
-                if (r.Model == m.Model) sc += 100;
+                if (SameModel(r.Model, m.Model)) sc += 100;
                 if (r.W == m.Bounds.Width && r.H == m.Bounds.Height) sc += 40;
                 else
                 {
@@ -56,7 +72,7 @@ public static class LayoutEngine
         }
         int srcCount = p.Monitors.Count > 0 ? p.Monitors.Count : StoreData.MonitorsFromKey(p.Key).Count;
         score += srcCount == mons.Count ? 30 : -15 * Math.Abs(srcCount - mons.Count);
-        if (p.Latest?.Source == "old") score -= 60; // eski sürüm kayıtları en son tercih
+        if (p.Latest?.Source == "old") score -= 60;
         return score;
     }
 
@@ -65,7 +81,8 @@ public static class LayoutEngine
 
     public static Snapshot Capture(List<IconPos> icons, List<MonitorInfo> mons, Size spacing, string source)
     {
-        var s = new Snapshot { SavedUtc = DateTime.UtcNow, Source = source, SpacingW = spacing.Width, SpacingH = spacing.Height };
+        var s = new Snapshot { SavedUtc = DateTime.UtcNow, Source = source, SpacingW = spacing.Width, SpacingH = spacing.Height,
+            Monitors = mons.Select(MonitorRec.From).ToList() };
         foreach (var i in icons)
         {
             var m = DisplayInfo.For(mons, i.X, i.Y);
@@ -112,7 +129,7 @@ public static class LayoutEngine
         var result = new List<IconPos>();
         if (mons.Count == 0) return result;
         var primary = mons.FirstOrDefault(m => m.Primary) ?? mons[0];
-        var srcMons = src.Monitors.Count > 0 ? src.Monitors : StoreData.MonitorsFromKey(src.Key);
+        var srcMons = snap.Monitors is { Count: > 0 } saved ? saved : MonitorsOf(src);
         var assignments = AssignMonitors(srcMons, mons, primary);
         var targetUse = assignments.Values.GroupBy(m => m.Device).ToDictionary(g => g.Key, g => g.Count());
         var srcSpacing = SpacingOf(snap, srcMons);
@@ -124,13 +141,16 @@ public static class LayoutEngine
         {
             var sm = SourceMonitor(srcMons, e);
             var tm = sm != null ? assignments[sm] : mons.FirstOrDefault(m => m.Model == e.Mon) ?? primary;
-            if (sm != null && targetUse[tm.Device] == 1 && sm.Model == tm.Model
+            if (sm != null && targetUse[tm.Device] == 1 && SameModel(sm.Model, tm.Model)
                 && sm.W == tm.Bounds.Width && sm.H == tm.Bounds.Height && sm.Dpi == tm.Dpi
                 && sm.Work.Size == tm.Work.Size && srcSpacing == targetSpacing)
             {
                 int x = e.X - sm.Work.Left + tm.Work.Left, y = e.Y - sm.Work.Top + tm.Work.Top;
-                result.Add(new IconPos(e.Key, x, y));
-                Mark(used, tm, (x - tm.Work.Left + tw / 2) / tw, (y - tm.Work.Top + th / 2) / th);
+                var cell = ((x - tm.Work.Left + tw / 2) / tw, (y - tm.Work.Top + th / 2) / th);
+                if (!used.TryGetValue(tm.Device, out var set)) used[tm.Device] = set = new();
+                if (tm.Work.Contains(x, y) && set.Add(cell))
+                    result.Add(new IconPos(e.Key, x, y));
+                else pending.Add((e, sm, tm));
             }
             else pending.Add((e, sm, tm));
         }
@@ -282,21 +302,27 @@ public static class LayoutEngine
         Size spacing, IReadOnlyList<IconPos> present, out bool exact)
     {
         var presentKeys = present.Select(i => i.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var known = new Snapshot { SpacingW = snap.SpacingW, SpacingH = snap.SpacingH,
-            Icons = snap.Icons.Where(i => presentKeys.Contains(i.Key)).ToList() };
-        var result = Build(src, known, mons, spacing, out exact);
+        var result = Build(src, snap, mons, spacing, out exact).Where(i => presentKeys.Contains(i.Key)).ToList();
         if (mons.Count == 0) return result;
         var have = new HashSet<string>(result.Select(r => r.Key), StringComparer.OrdinalIgnoreCase);
         var missing = presentKeys.Where(k => !have.Contains(k)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (missing.Count == 0) return result;
         int tw = Math.Max(20, spacing.Width), th = Math.Max(20, spacing.Height);
         var hints = new Dictionary<string, IconPos>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in all.Where(p => p != src && p.Latest != null).OrderByDescending(p => p.Latest!.SavedUtc))
+        var profiles = all.Where(p => p.Preferred != null)
+            .OrderByDescending(p => p.Key == src.Key).ThenByDescending(p => ModelMatches(p, mons))
+            .ThenByDescending(p => p.Pinned != null).ThenByDescending(p => p.Preferred!.SavedUtc)
+            .ThenBy(p => p.Key, StringComparer.Ordinal);
+        foreach (var p in profiles)
         {
-            var snapP = p.Latest!;
-            if (!snapP.Icons.Any(i => missing.Contains(i.Key))) continue;
-            foreach (var t in Build(p, snapP, mons, spacing, out _).Where(t => missing.Contains(t.Key)))
-                hints.TryAdd(t.Key, t);
+            foreach (var record in p.History.Where(h => h != snap && h.Source != "old")
+                .OrderByDescending(h => h.Source == "pinned"))
+            {
+                if (!record.Icons.Any(i => missing.Contains(i.Key) && !hints.ContainsKey(i.Key))) continue;
+                foreach (var t in Build(p, record, mons, spacing, out _).Where(t => missing.Contains(t.Key)))
+                    hints.TryAdd(t.Key, t);
+                if (hints.Count == missing.Count) break;
+            }
             if (hints.Count == missing.Count) break;
         }
         var used = new Dictionary<string, HashSet<(int, int)>>();
@@ -305,7 +331,8 @@ public static class LayoutEngine
             var m = DisplayInfo.For(mons, icon.X, icon.Y);
             Mark(used, m, (icon.X - m.Work.Left + tw / 2) / tw, (icon.Y - m.Work.Top + th / 2) / th);
         }
-        foreach (var icon in present.Where(i => missing.Contains(i.Key)).OrderBy(i => i.Y).ThenBy(i => i.X))
+        foreach (var icon in present.Where(i => missing.Contains(i.Key)).OrderByDescending(i => hints.ContainsKey(i.Key))
+            .ThenBy(i => i.Y).ThenBy(i => i.X).ThenBy(i => i.Key, StringComparer.OrdinalIgnoreCase))
         {
             var position = hints.GetValueOrDefault(icon.Key) ?? icon;
             var m = DisplayInfo.For(mons, position.X, position.Y);
@@ -346,7 +373,7 @@ public static class LayoutEngine
         var ordered = source.OrderByDescending(m => m.Primary).ToList();
         foreach (var old in ordered)
         {
-            var match = available.Where(m => m.Model == old.Model)
+            var match = available.Where(m => SameModel(m.Model, old.Model))
                 .OrderByDescending(m => m.Primary == old.Primary)
                 .ThenBy(m => Math.Abs((long)m.Bounds.X - old.X) + Math.Abs((long)m.Bounds.Y - old.Y))
                 .FirstOrDefault();

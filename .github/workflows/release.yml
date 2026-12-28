@@ -77,21 +77,32 @@ jobs:
           Write-Host "makensis: $mk"
           & $mk -V2 "/DVERSION=$v" "/DEXE=..\out\DesktopDuzenSabitleyici.exe" "/DOUTFILE=..\out\DesktopDuzenSabitleyici-Setup-$v.exe" installer\setup.nsi
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Açılış testi + ekran görüntüleri
+      - name: Yalıtılmış Windows kurulum ve açılış testi
         shell: pwsh
         timeout-minutes: 8
         run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $testDir = Join-Path $env:RUNNER_TEMP 'DDS-installed'
+          $env:DDS_DATA_DIR = Join-Path $env:RUNNER_TEMP 'DDS-test-data'
+          $setup = Start-Process -FilePath "out\DesktopDuzenSabitleyici-Setup-$v.exe" -ArgumentList "/S /D=$testDir" -WindowStyle Hidden -PassThru
+          if (-not $setup.WaitForExit(90000)) { $setup.Kill(); throw "NSIS timeout" }
+          if ($setup.ExitCode -ne 0) { throw "NSIS exit $($setup.ExitCode)" }
+          $installed = Join-Path $testDir 'DesktopDuzenSabitleyici.exe'
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash out\DesktopDuzenSabitleyici.exe).Hash) { throw "NSIS payload mismatch" }
+          if ((Get-Item $installed).VersionInfo.FileVersion -ne "$v.0") { throw "Installed version mismatch" }
           New-Item -ItemType Directory -Force screens | Out-Null
           $runs = @(
             @('tr-falcon-dark',  '--lang','tr','--scheme','falcon','--theme','dark','--dialog','onboarding'),
             @('ar-falcon-light', '--lang','ar','--scheme','falcon','--theme','light','--dialog','whatsnew'),
             @('tr-klasik',       '--lang','tr','--scheme','klasik','--theme','dark','--dialog','contact'),
-            @('en-zumrut-light', '--lang','en','--scheme','zumrut','--theme','light','--dialog','archive')
+            @('en-zumrut-light', '--lang','en','--scheme','zumrut','--theme','light','--dialog','archive'),
+            @('dds-qhd-2560x1440', '--lang','en','--scheme','falcon','--theme','dark','--dialog','qhd'),
+            @('dds-update-prompt', '--lang','tr','--scheme','falcon','--theme','dark','--dialog','update')
           )
           $fail = 0
           foreach ($r in $runs) {
             $a = @('--screenshot', "screens\$($r[0]).png") + $r[1..($r.Length-1)]
-            $p = Start-Process -FilePath out\DesktopDuzenSabitleyici.exe -ArgumentList $a -PassThru
+            $p = Start-Process -FilePath $installed -ArgumentList $a -PassThru
             if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Host "::error::$($r[0]) zaman aşımı"; $fail++ ; continue }
             if ($p.ExitCode -ne 0 -or -not (Test-Path "screens\$($r[0]).png")) { Write-Host "::error::$($r[0]) açılamadı (çıkış $($p.ExitCode))"; $fail++ }
           }

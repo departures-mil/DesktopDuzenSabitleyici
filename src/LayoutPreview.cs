@@ -12,13 +12,30 @@ public sealed class LayoutPreview : Panel
     readonly StoreData store;
     readonly Func<string> currentKey;
     readonly ToolTip tip = new() { InitialDelay = 150, ReshowDelay = 50 };
-    readonly List<(RectangleF r, string name)> hits = new();
+    readonly List<(RectangleF r, string name, string key)> hits = new();
     string? lastTip, snapId;
+    string? dragged;
+    Point dragStart;
+    float scale, originX, originY;
     bool showOnCurrent;
+    List<MonitorRec>? draftMonitors;
+    List<IconPos>? draftIcons;
+    Size draftSpacing;
+
+    public event Action<string, Point>? IconDropped;
+
+    public void ShowDraft(List<MonitorInfo> monitors, List<IconPos> icons, Size spacing)
+    {
+        draftMonitors = monitors.Select(MonitorRec.From).ToList();
+        draftIcons = icons;
+        draftSpacing = spacing;
+        Invalidate();
+    }
 
     /// <summary>Smaller margins for the embedded (main window) version.</summary>
     public bool Compact { get; set; }
     public string EmptyText { get; set; } = "";
+    internal bool GenericIcons { get; set; }
 
     public string? SnapId { get => snapId; set { snapId = value; Invalidate(); } }
     public bool ShowOnCurrent { get => showOnCurrent; set { showOnCurrent = value; Invalidate(); } }
@@ -57,35 +74,41 @@ public sealed class LayoutPreview : Panel
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         hits.Clear();
 
-        if (SnapId is not string id || store.Find(id) is not { } f)
+        List<MonitorRec> mons;
+        List<(string key, int x, int y)> icons;
+        Size spacing;
+        if (draftMonitors != null && draftIcons != null)
+        {
+            mons = draftMonitors;
+            icons = draftIcons.Select(i => (i.Key, i.X, i.Y)).ToList();
+            spacing = draftSpacing;
+        }
+        else if (SnapId is string id && store.Find(id) is { } f)
+        {
+            var (p, s) = f;
+            if (ShowOnCurrent && p.Key != currentKey())
+            {
+                var cur = DisplayInfo.GetMonitors();
+                mons = cur.Select(MonitorRec.From).ToList();
+                spacing = DesktopIcons.LastSpacing;
+                var t = DDS.LayoutEngine.Build(p, s, cur, spacing, out _);
+                icons = t.Select(i => (i.Key, i.X, i.Y)).ToList();
+            }
+            else
+            {
+                mons = s.Monitors ?? (p.Monitors.Count > 0 ? p.Monitors : StoreData.MonitorsFromKey(p.Key));
+                int dpi = mons.FirstOrDefault(m => m.Primary)?.Dpi ?? 96;
+                spacing = s.SpacingW > 10 && s.SpacingH > 10 ? new Size(s.SpacingW, s.SpacingH)
+                    : new Size(76 * dpi / 96, 106 * dpi / 96);
+                icons = s.Icons.Select(i => (i.Key, i.X, i.Y)).ToList();
+            }
+        }
+        else
         {
             if (EmptyText.Length > 0)
                 TextRenderer.DrawText(g, EmptyText, Font, ClientRectangle, Theme.Sub,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
             return;
-        }
-        var (p, s) = f;
-        bool onCurrent = ShowOnCurrent && p.Key != currentKey();
-
-        List<MonitorRec> mons;
-        List<(string key, int x, int y)> icons;
-        Size spacing;
-        if (onCurrent)
-        {
-            var cur = DisplayInfo.GetMonitors();
-            mons = cur.Select(MonitorRec.From).ToList();
-            spacing = DesktopIcons.LastSpacing;
-            List<IconPos> t;
-            try { t = DDS.LayoutEngine.Build(p, s, cur, spacing, out _); } catch { t = new(); }
-            icons = t.Select(i => (i.Key, i.X, i.Y)).ToList();
-        }
-        else
-        {
-            mons = p.Monitors.Count > 0 ? p.Monitors : StoreData.MonitorsFromKey(p.Key);
-            int dpi = mons.FirstOrDefault(m => m.Primary)?.Dpi ?? 96;
-            spacing = s.SpacingW > 10 && s.SpacingH > 10 ? new Size(s.SpacingW, s.SpacingH)
-                : new Size(76 * dpi / 96, 106 * dpi / 96);
-            icons = s.Icons.Select(i => (i.Key, i.X, i.Y)).ToList();
         }
         if (mons.Count == 0) return;
 
@@ -96,6 +119,7 @@ public sealed class LayoutPreview : Panel
         if (avW < 50 || avH < 50) return;
         float k = Math.Min(avW / vb.Width, avH / vb.Height);
         float ox = pad + (avW - vb.Width * k) / 2 - vb.X * k, oy = pad + (avH - vb.Height * k) / 2 - vb.Y * k;
+        (scale, originX, originY) = (k, ox, oy);
         RectangleF Map(Rectangle r) => new(ox + r.X * k, oy + r.Y * k, r.Width * k, r.Height * k);
 
         // monitors
@@ -144,8 +168,8 @@ public sealed class LayoutPreview : Panel
         // icons
         float cw = spacing.Width * k, ch = spacing.Height * k;
         float isz = Math.Max(6f, Math.Min(cw * 0.55f, ch * 0.42f));
-        float fontPx = Math.Clamp(ch * 0.12f, 6f, 13f);
-        bool labels = ch >= 34;
+        float fontPx = Math.Clamp(ch * (draftIcons == null ? 0.12f : 0.20f), 6f, 13f);
+        bool labels = ch >= (draftIcons == null ? 34 : 24);
         using var font = new Font("Segoe UI", fontPx, GraphicsUnit.Pixel);
         using var shadow = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
         using var sfl = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter };
@@ -153,7 +177,7 @@ public sealed class LayoutPreview : Panel
         foreach (var (key, x, y) in icons)
         {
             if (!mons.Any(m => m.Bounds.Contains(x + 4, y + 4))) outside++;
-            var (img, name) = IconCache.Get(key);
+            var (img, name) = GenericIcons ? ((Bitmap?)null, key) : IconCache.Get(key);
             float cx = ox + x * k, cy = oy + y * k;
             var ir = new RectangleF(cx + (cw - isz) / 2, cy + ch * 0.06f, isz, isz);
             if (img != null) g.DrawImage(img, ir);
@@ -170,7 +194,7 @@ public sealed class LayoutPreview : Panel
                 g.DrawString(name, font, shadow, tr2, sfl);
                 g.DrawString(name, font, Brushes.White, tr, sfl);
             }
-            hits.Add((new RectangleF(cx, cy, cw, ch), name));
+            hits.Add((new RectangleF(cx, cy, cw, ch), name, key));
         }
 
         if (outside > 0)
@@ -184,6 +208,7 @@ public sealed class LayoutPreview : Panel
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (dragged != null) return;
         string? t = null;
         for (int i = hits.Count - 1; i >= 0; i--)
             if (hits[i].r.Contains(e.Location)) { t = hits[i].name; break; }
@@ -191,6 +216,38 @@ public sealed class LayoutPreview : Panel
         lastTip = t;
         if (t == null) tip.Hide(this);
         else tip.Show(t, this, e.X + D(14), e.Y + D(18), 4000);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || IconDropped == null) return;
+        dragged = hits.LastOrDefault(h => h.r.Contains(e.Location)).key;
+        if (dragged == null) return;
+        dragStart = e.Location;
+        Capture = true;
+        Cursor = Cursors.SizeAll;
+        tip.Hide(this);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || dragged is not string key) return;
+        dragged = null;
+        Capture = false;
+        Cursor = Cursors.Default;
+        if (scale > 0 && (Math.Abs(e.X - dragStart.X) > 3 || Math.Abs(e.Y - dragStart.Y) > 3))
+            IconDropped?.Invoke(key, new Point((int)Math.Floor((e.X - originX) / scale),
+                (int)Math.Floor((e.Y - originY) / scale)));
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (Capture) return;
+        dragged = null;
+        Cursor = Cursors.Default;
     }
 
     /// <summary>

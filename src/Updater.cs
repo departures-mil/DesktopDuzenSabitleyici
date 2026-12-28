@@ -9,7 +9,16 @@ namespace DDS;
 /// <param name="PatchUrl">FCD1 yaması (yalnızca değişen kısımlar); null = bu sürüm için yama yok.</param>
 /// <param name="NeedsSetup">Kurulu sürüm latest.json → minVersion'ın altında: tam kurulum (win-setup) gerekir.</param>
 public sealed record UpdateInfo(Version Version, string Url, long Size, string? PatchUrl = null, long PatchSize = 0,
-    string? Sha256 = null, string? PatchSha256 = null, bool NeedsSetup = false, Dictionary<string, string>? Notes = null);
+    string? Sha256 = null, string? PatchSha256 = null, bool NeedsSetup = false, Dictionary<string, string>? Notes = null,
+    string? LocalDirectory = null);
+
+public sealed class UpdatePromptSession
+{
+    readonly HashSet<Version> shown = new();
+
+    public bool TryShow(UpdateInfo? update, Version installed, bool ready) =>
+        ready && update != null && update.Version > installed && shown.Add(update.Version);
+}
 
 /// <summary>
 /// Tek tıkla güncelleme — ortak çekirdek kuralları (SPEC.md): GitHub Releases → latest.json → kanal "win-exe"
@@ -20,6 +29,7 @@ public static class Updater
 {
     public const string Owner = "departures-mil";
     public const string Repo = "DesktopDuzenSabitleyici";
+    const string AppId = "desktop-duzen-sabitleyici";
     public const string Channel = "win-exe";
     public const string SetupChannel = "win-setup";
     /// <summary>Eski istemcilerin (1.0.x) aradığı exe adı — yeni sürümlerde de aynı adla yayınlanır (köprü).</summary>
@@ -80,7 +90,46 @@ public static class Updater
         return new UpdateInfo(v, Url(file), (long?)a["size"] ?? 0, pUrl, pSize, (string?)a["sha256"], pSha, setup, notes);
     }
 
-    public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct = default)
+    public static string LocalDirectory => Path.Combine(Storage.Dir, "updates");
+
+    public static UpdateInfo? LocalPlan(string directory, Version installed, string? installedFile)
+    {
+        var manifest = Path.Combine(directory, "latest.json");
+        if (!File.Exists(manifest)) return null;
+        var json = File.ReadAllText(manifest);
+        if ((string?)JsonNode.Parse(json)?["app"] != AppId) return null;
+        var plan = Plan(json, installed);
+        if (plan == null) return null;
+        bool full = Verified(LocalFile(directory, plan.Url), plan.Sha256, plan.Size);
+        bool patch = plan.Sha256 is { Length: 64 } && installedFile != null && File.Exists(installedFile) && plan.PatchUrl != null
+            && Verified(LocalFile(directory, plan.PatchUrl), plan.PatchSha256, plan.PatchSize);
+        if (!full && !patch) return null;
+        return plan with { LocalDirectory = directory, PatchUrl = patch ? plan.PatchUrl : null };
+    }
+
+    static string LocalFile(string directory, string url) =>
+        Path.Combine(directory, Path.GetFileName(Uri.UnescapeDataString(new Uri(url).AbsolutePath)));
+
+    static bool Verified(string path, string? sha, long size) =>
+        sha is { Length: 64 } && File.Exists(path) && (size == 0 || new FileInfo(path).Length == size)
+        && string.Equals(Fcd1.Sha256Hex(path), sha, StringComparison.OrdinalIgnoreCase);
+
+    public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct = default, bool offline = false)
+    {
+        UpdateInfo? local = null;
+        try { local = await Task.Run(() => LocalPlan(LocalDirectory, Current, Environment.ProcessPath), ct); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or UriFormatException
+            or InvalidOperationException) { }
+        if (offline) return local;
+        try
+        {
+            var online = await CheckOnlineAsync(ct);
+            return local != null && (online == null || local.Version >= online.Version) ? local : online;
+        }
+        catch (Exception ex) when (local != null && ex is not OperationCanceledException) { return local; }
+    }
+
+    static async Task<UpdateInfo?> CheckOnlineAsync(CancellationToken ct)
     {
         using var http = NewClient();
         http.Timeout = TimeSpan.FromSeconds(20);
@@ -113,12 +162,18 @@ public static class Updater
     /// progress(inen, toplam); patchMode(true) = yalnızca değişen kısımlar.
     /// </summary>
     public static async Task<string> DownloadAsync(UpdateInfo info, Action<long, long> progress, CancellationToken ct,
-        Action<bool>? patchMode = null, string? installedFile = null)
+        Action<bool>? patchMode = null, string? installedFile = null, string? cacheDirectory = null)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "DDS_update");
+        ct.ThrowIfCancellationRequested();
+        var dir = cacheDirectory ?? Path.Combine(Path.GetTempPath(), "DDS_update");
         Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, info.NeedsSetup ? $"DesktopDuzenSabitleyici-Setup-{info.Version.ToString(3)}.exe" : $"DesktopDuzenSabitleyici_{info.Version.ToString(3)}.exe");
         var cur = installedFile ?? Environment.ProcessPath;
+        if (Verified(file, info.Sha256, info.Size))
+        {
+            progress(info.Size, info.Size);
+            return file;
+        }
 
         if (info.PatchUrl != null && !info.NeedsSetup && cur != null && File.Exists(cur))
         {
@@ -126,7 +181,7 @@ public static class Updater
             try
             {
                 patchMode?.Invoke(true);
-                await FetchAsync(info.PatchUrl, info.PatchSize, patch, progress, ct);
+                await GetFile(info.PatchUrl, info.PatchSize, patch);
                 if (info.PatchSha256 != null && !string.Equals(Fcd1.Sha256Hex(patch), info.PatchSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("patch sha256");
                 await Task.Run(() => Fcd1.Apply(cur, patch, file), ct);
@@ -140,13 +195,26 @@ public static class Updater
         }
 
         patchMode?.Invoke(false);
-        await FetchAsync(info.Url, info.Size, file, progress, ct);
+        await GetFile(info.Url, info.Size, file);
         if (info.Sha256 != null && !string.Equals(Fcd1.Sha256Hex(file), info.Sha256, StringComparison.OrdinalIgnoreCase))
         {
             try { File.Delete(file); } catch { }
             throw new InvalidDataException(CoreStrings.T("fc.update.bad"));
         }
         return file;
+
+        Task GetFile(string url, long size, string destination)
+        {
+            if (info.LocalDirectory == null) return FetchAsync(url, size, destination, progress, ct);
+            return Task.Run(() =>
+            {
+                string source = LocalFile(info.LocalDirectory, url);
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(source)) throw new FileNotFoundException(CoreStrings.T("fc.update.bad"));
+                File.Copy(source, destination, true);
+                progress(size, size);
+            }, ct);
+        }
     }
 
     static async Task FetchAsync(string url, long expected, string file, Action<long, long> progress, CancellationToken ct)
@@ -176,12 +244,13 @@ public static class Updater
     }
 
     /// <summary>Kurulum gerekiyorsa kurulum programını çalıştırır; değilse çalışan exe'yi indirileniyle değiştirip yeniden başlatır.</summary>
-    public static void ApplyAndRestart(string newFile, UpdateInfo? info = null)
+    public static void ApplyAndRestart(string newFile, UpdateInfo? info = null, bool hidden = false, bool minimized = false)
     {
         if (info?.Notes != null)
             CoreState.Set("whatsnew.pending", new Dictionary<string, object> { ["version"] = info.Version.ToString(3), ["notes"] = info.Notes });
         var cur = Environment.ProcessPath!;
         int pid = Environment.ProcessId;
+        string restart = "--updated" + (hidden ? " --tray" : minimized ? " --minimized" : "");
         var script = Path.Combine(Path.GetTempPath(), "DDS_update", "apply.cmd");
         if (info?.NeedsSetup == true)
         {
@@ -195,7 +264,7 @@ chcp 65001 >nul
 tasklist /FI ""PID eq {pid}"" 2>nul | find ""{pid}"" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)
 start """" /wait ""{setup}"" /S
 del ""{setup}"" >nul 2>&1
-if exist ""%LOCALAPPDATA%\Programs\DesktopDuzenSabitleyici\{AssetName}"" (start """" ""%LOCALAPPDATA%\Programs\DesktopDuzenSabitleyici\{AssetName}"" --updated) else if exist ""{cur}"" start """" ""{cur}"" --updated
+if exist ""%LOCALAPPDATA%\Programs\DesktopDuzenSabitleyici\{AssetName}"" (start """" ""%LOCALAPPDATA%\Programs\DesktopDuzenSabitleyici\{AssetName}"" {restart}) else if exist ""{cur}"" start """" ""{cur}"" {restart}
 del ""%~f0""
 ");
             Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{script}\"")
@@ -216,9 +285,12 @@ set n=0
 copy /y ""{newFile}"" ""{cur}"" >nul && goto ok
 set /a n+=1
 if %n% lss 20 (ping -n 2 127.0.0.1 >nul & goto copy)
+start """" ""{cur}"" {restart}
+goto end
 :ok
 del ""{newFile}"" >nul 2>&1
-start """" ""{cur}"" --updated
+start """" ""{cur}"" {restart}
+:end
 del ""%~f0""
 ");
         Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{script}\"")

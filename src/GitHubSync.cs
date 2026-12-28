@@ -82,7 +82,8 @@ public static class GitHubSync
         var payload = new JsonObject
         {
             ["description"] = Description,
-            ["files"] = new JsonObject { [FileName] = new JsonObject { ["content"] = Storage.Serialize(merged) } },
+            ["files"] = new JsonObject { [FileName] = new JsonObject { ["content"] = Storage.Serialize(
+                new StoreData { Displays = merged.Displays, Archive = merged.Archive, LastKey = merged.LastKey }) } },
         };
 
         HttpResponseMessage up;
@@ -147,12 +148,10 @@ public static class GitHubSync
 /// </summary>
 public static class SyncMerge
 {
-    static int Rank(string s) => s is "manual" or "hotkey" ? 2 : s == "user" ? 1 : 0;
-
     public static StoreData Merge(StoreData local, StoreData? remote)
     {
         if (remote == null) return local;
-        var m = new StoreData { LastKey = local.LastKey };
+        var m = new StoreData { LastKey = local.LastKey, UndoLayout = local.UndoLayout };
 
         // 1) arşiv: kimliğe göre birleşim, "geri alındı" VEYA ile
         foreach (var a in local.Archive.Concat(remote.Archive))
@@ -181,7 +180,7 @@ public static class SyncMerge
                     if (Same(cur, h)) continue;
                     bool iconsSame = LayoutEngine.SameIcons(cur, h) && cur.SpacingW == h.SpacingW && cur.SpacingH == h.SpacingH;
                     // yerel önce eklendi: uzak taraf yalnızca daha güçlü kaynaksa kazanır
-                    var win = Rank(h.Source) > Rank(cur.Source) ? h : cur;
+                    var win = StoreData.Rank(h.Source) > StoreData.Rank(cur.Source) ? h : cur;
                     var lose = ReferenceEquals(win, h) ? cur : h;
                     if (ReferenceEquals(win, h)) t.History[t.History.IndexOf(cur)] = h;
                     if (!iconsSame)

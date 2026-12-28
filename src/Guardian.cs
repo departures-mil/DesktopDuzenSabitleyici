@@ -39,6 +39,9 @@ public sealed class Guardian : IDisposable
     int restoreStep = -1;
     int restoreErrors;
     List<IconPos>? target;
+    Profile? requestedProfile;
+    Snapshot? requestedSnapshot;
+    bool undoRequested;
     bool targetExact, targetManual;
     string? forcedSnapId;
 
@@ -64,6 +67,7 @@ public sealed class Guardian : IDisposable
     public string CurrentKey => lastKey;
     public bool Busy => restoreStep >= 0;
     public bool Trusted => trusted;
+    public bool CanUndo => store.UndoLayout?.Latest is { Icons.Count: > 0 } && !Busy;
 
     public Guardian(StoreData store, Settings settings)
     {
@@ -87,6 +91,7 @@ public sealed class Guardian : IDisposable
         if (Storage.Migrated > 0) Emit("log_migrated", Storage.Migrated);
         tick.Start();
         autoSaveTimer.Start();
+        OnTick();
     }
 
     string Friendly() => DisplayInfo.Friendly(Monitors, Lang.T("primary"));
@@ -107,7 +112,7 @@ public sealed class Guardian : IDisposable
         Quarantine();
         PreserveBeforeChange();
         trusted = false;
-        if (initialized && settings.Protect) ScheduleRestore(2500, forcedSnapId);
+        if (initialized && settings.Protect) ScheduleRestore(2500);
     }
 
     void OnSystemDisplayChanged(object? s, EventArgs e)
@@ -137,7 +142,7 @@ public sealed class Guardian : IDisposable
         if (CheckDisplay() || !initialized || !settings.Protect) return;
         PreserveBeforeChange();
         trusted = false;
-        ScheduleRestore(2500, forcedSnapId);
+        ScheduleRestore(2500);
     }
 
     bool CheckDisplay()
@@ -154,7 +159,8 @@ public sealed class Guardian : IDisposable
         Quarantine();
         Emit("log_changed", Friendly());
         Changed?.Invoke();
-        if (initialized && settings.Protect) ScheduleRestore(2500, forcedSnapId);
+        if (initialized && settings.Protect) ScheduleRestore(2500);
+        else if (Busy) { restoreTimer.Stop(); restoreStep = -1; }
         return true;
     }
 
@@ -220,6 +226,7 @@ public sealed class Guardian : IDisposable
         Touch();
         Quarantine();
         if (!initialized || !settings.Protect) return;
+        PreserveBeforeChange();
         Emit("log_explorer");
         ScheduleRestore(3000);
     }
@@ -242,6 +249,7 @@ public sealed class Guardian : IDisposable
         // Explorer restarted (crash, update, sign-in) -> it may have shuffled the icons.
         if (lastViewHwnd != IntPtr.Zero && DesktopIcons.LastViewHwnd != lastViewHwnd)
         {
+            PreserveBeforeChange();
             lastViewHwnd = DesktopIcons.LastViewHwnd;
             Quarantine();
             Emit("log_explorer");
@@ -260,27 +268,55 @@ public sealed class Guardian : IDisposable
         if (IconCount != cur.Count) { IconCount = cur.Count; Changed?.Invoke(); }
         var map = ToMap(cur);
 
-        if (baseline == null) { baseline = map; MarkTrusted(cur); return; }
+        if (baseline == null) { baseline = map; if (trusted) RememberObserved(cur); return; }
 
         var (moved, membership) = Compare(baseline, map);
-        if (!moved && !membership) { candidate = null; MarkTrusted(cur); return; }
+        if (!moved && !membership) { candidate = null; if (trusted) RememberObserved(cur); return; }
         Touch();
 
         if (!moved)
         {
+            var previous = baseline;
+            if (cur.Any(i => !previous.ContainsKey(i.Key)) && ChooseLayout()?.s.Source == "pinned")
+            {
+                // Learn positions for newcomers while using the existing live icons as anchors.
+                var anchors = LayoutEngine.Capture(cur.Where(i => previous.ContainsKey(i.Key)).ToList(),
+                    Monitors, DesktopIcons.LastSpacing, "presave");
+                var additions = LayoutEngine.BuildAll(store.Displays.Values,
+                    LayoutEngine.Shape(Monitors, lastKey, Friendly()), anchors, Monitors, DesktopIcons.LastSpacing,
+                    cur, out _).Where(i => !previous.ContainsKey(i.Key)).ToList();
+                if (LayoutEngine.Mismatches(additions, cur, DesktopIcons.LastSpacing) > 0)
+                {
+                    try { DesktopIcons.Write(additions, settings.DisableAutoArrange); }
+                    catch (Exception ex) { Emit("log_err", ex.Message); }
+                    baseline = map;
+                    return;
+                }
+            }
             // Icons were only added or removed: remember the new set (only if this desktop is a real arrangement).
             baseline = map;
             if (trusted) Save(cur, "user");
-            MarkTrusted(cur);
+            if (trusted) RememberObserved(cur);
+            return;
+        }
+
+        if (InQuarantine)
+        {
+            candidate = null;
+            if (ChooseSource() != null)
+            {
+                Emit("log_reshuffle");
+                ScheduleRestore(300);
+            }
             return;
         }
 
         // Something moved. Wait for one more identical reading so we never save in the middle of a drag.
-        if (candidate == null || Compare(candidate, map).moved) { candidate = map; return; }
+        if (candidate == null || Compare(candidate, map) != (false, false)) { candidate = map; return; }
 
         bool reshuffle = LayoutEngine.LooksLikeReshuffle(baseline, map);
         candidate = null;
-        if (reshuffle && InQuarantine && ChooseSource() != null)
+        if (reshuffle && ChooseSource() != null)
         {
             // Windows rearranged the desktop on its own (screen change, sleep, Explorer): put it back.
             Emit("log_reshuffle");
@@ -292,7 +328,7 @@ public sealed class Guardian : IDisposable
         baseline = map;
         trusted = true;
         Save(cur, "user");
-        MarkTrusted(cur);
+        RememberObserved(cur);
         Emit("log_saved", cur.Count);
     }
 
@@ -309,17 +345,15 @@ public sealed class Guardian : IDisposable
         {
             trusted = true;
             Save(cur, "user");
-            MarkTrusted(cur);
+            RememberObserved(cur);
             Emit("log_saved", cur.Count);
             Changed?.Invoke();
             return;
         }
 
         // Just converted from the old version: old records may already be broken, never apply them on our own.
-        if (Storage.Migrated > 0 || !settings.Protect)
+        if (!settings.Protect)
         {
-            trusted = settings.Protect;
-            MarkTrusted(cur);
             Changed?.Invoke();
             return;
         }
@@ -327,8 +361,9 @@ public sealed class Guardian : IDisposable
         var src = ChooseSource();
         if (src != null)
         {
-            var t = LayoutEngine.Build(src.Value.p, src.Value.s, Monitors, DesktopIcons.LastSpacing, out bool exact);
-            if (!exact || LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) > 0)
+            var t = LayoutEngine.BuildAll(store.Displays.Values, src.Value.p, src.Value.s, Monitors,
+                DesktopIcons.LastSpacing, cur, out bool exact);
+            if (!exact || src.Value.p.Key != lastKey || LayoutEngine.Mismatches(t, cur, DesktopIcons.LastSpacing) > 0)
             {
                 // The desktop does not look like the saved layout of this screen (changed while the PC was off).
                 Quarantine();
@@ -336,14 +371,13 @@ public sealed class Guardian : IDisposable
                 return;
             }
         }
-        trusted = true;
-        MarkTrusted(cur);
+        trusted = src != null;
+        if (trusted) RememberObserved(cur);
         Changed?.Invoke();
     }
 
-    void MarkTrusted(List<IconPos> cur)
+    void RememberObserved(List<IconPos> cur)
     {
-        if (!trusted) return;
         lastTrusted = cur;
         lastTrustedKey = lastKey;
         lastTrustedMons = Monitors;
@@ -356,10 +390,13 @@ public sealed class Guardian : IDisposable
     /// </summary>
     void PreserveBeforeChange()
     {
-        if (!settings.Protect || Busy || !trusted || lastTrusted == null || lastTrusted.Count == 0 || lastTrustedKey != lastKey) return;
+        if (!settings.Protect || Busy || lastTrusted is not { Count: > 0 } || lastTrustedKey != lastKey) return;
         var shape = LayoutEngine.Shape(lastTrustedMons, lastTrustedKey, FriendlyOf(lastTrustedMons));
         var snap = LayoutEngine.Capture(lastTrusted, lastTrustedMons, lastTrustedSpacing, "presave");
-        if (store.Add(shape, snap)) Emit("log_presave", snap.Icons.Count);
+        if (trusted) store.Add(shape, snap);
+        store.RememberUndo(shape, snap);
+        lastTrusted = null;
+        Emit("log_presave", snap.Icons.Count);
         store.LastKey = lastTrustedKey;
         Storage.SaveStore(store);
         LastSave = DateTime.Now;
@@ -374,11 +411,9 @@ public sealed class Guardian : IDisposable
             if (DisplayInfo.CurrentKey() != lastKey) return;
             var cur = DesktopIcons.Read();
             if (cur.Count == 0) return;
-            if (InQuarantine && baseline != null && Compare(baseline, ToMap(cur)).moved) return;
-            baseline = ToMap(cur);
-            candidate = null;
+            if (baseline == null || Compare(baseline, ToMap(cur)).moved) return;
             if (Save(cur, "auto")) Emit("log_autosave", cur.Count);
-            MarkTrusted(cur);
+            RememberObserved(cur);
         }
         catch { }
     }
@@ -392,7 +427,11 @@ public sealed class Guardian : IDisposable
         List<IconPos>? cur = null;
         try
         {
-            if (!InQuarantine && DisplayInfo.CurrentKey() == lastKey) cur = DesktopIcons.Read();
+            if (!InQuarantine && DisplayInfo.CurrentKey() == lastKey)
+            {
+                var observed = DesktopIcons.Read();
+                if (baseline != null && !Compare(baseline, ToMap(observed)).moved) cur = observed;
+            }
         }
         catch { cur = null; }
         try
@@ -432,7 +471,7 @@ public sealed class Guardian : IDisposable
             candidate = null;
             trusted = true;
             Save(cur, source);
-            MarkTrusted(cur);
+            RememberObserved(cur);
             Emit("log_saved", cur.Count);
         }
         catch (Exception ex) { Emit("log_err", ex.Message); }
@@ -459,6 +498,27 @@ public sealed class Guardian : IDisposable
         ScheduleRestore(150, snapId);
     }
 
+    public void ApplyPreview(Profile profile, Snapshot snapshot)
+    {
+        if (Busy || CheckDisplay() || lastKey != profile.Key
+            || !profile.Monitors.Select(m => m.Work).SequenceEqual(Monitors.Select(m => m.Work)))
+            throw new InvalidOperationException(Lang.T("layout_changed"));
+        ScheduleRestore(150);
+        requestedProfile = profile;
+        requestedSnapshot = snapshot;
+    }
+
+    public void Undo()
+    {
+        if (!CanUndo || store.UndoLayout is not { Latest: { } snap } backup) return;
+        CheckDisplay();
+        if (Busy) return;
+        ScheduleRestore(150);
+        requestedProfile = backup;
+        requestedSnapshot = snap;
+        undoRequested = true;
+    }
+
     public void ScheduleRestore(int delayMs, string? snapId = null)
     {
         restoreTimer.Stop();
@@ -467,6 +527,9 @@ public sealed class Guardian : IDisposable
         restoreErrors = 0;
         target = null;
         forcedSnapId = snapId;
+        requestedProfile = null;
+        requestedSnapshot = null;
+        undoRequested = false;
         restoreTimer.Interval = Math.Max(50, delayMs);
         restoreTimer.Start();
     }
@@ -495,8 +558,9 @@ public sealed class Guardian : IDisposable
     List<IconPos>? ComputeTarget(out bool exact, List<IconPos> present)
     {
         exact = false;
-        var choice = forcedSnapId == null ? ChooseLayout() : null;
-        (Profile p, Snapshot s)? src = forcedSnapId != null ? store.Find(forcedSnapId)
+        var choice = forcedSnapId == null && requestedSnapshot == null ? ChooseLayout() : null;
+        (Profile p, Snapshot s)? src = requestedProfile != null && requestedSnapshot != null ? (requestedProfile, requestedSnapshot)
+            : forcedSnapId != null ? store.Find(forcedSnapId)
             : choice is { } selected ? (selected.p, selected.s) : null;
         if (src == null || src.Value.s.Icons.Count == 0) return null;
         if (choice is { } ch)
@@ -521,9 +585,15 @@ public sealed class Guardian : IDisposable
             if (restoreStep == 0)
             {
                 lastViewSpacing = DesktopIcons.LastSpacing;
-                targetManual = forcedSnapId != null;
+                targetManual = forcedSnapId != null || requestedSnapshot != null;
                 target = ComputeTarget(out targetExact, cur);
                 if (target == null) { Finish(); return; }
+                if (targetManual && !undoRequested)
+                {
+                    var shape = LayoutEngine.Shape(Monitors, lastKey, Friendly());
+                    store.RememberUndo(shape, LayoutEngine.Capture(cur, Monitors, lastViewSpacing, "presave"));
+                    Storage.SaveStore(store, throwOnError: true);
+                }
                 DesktopIcons.Write(target, settings.DisableAutoArrange);
                 restoreStep = 1;
                 restoreTimer.Interval = 2500;
@@ -572,21 +642,28 @@ public sealed class Guardian : IDisposable
             if (verified)
             {
                 LastRestore = DateTime.Now;
+                if (wasManual) quarantineUntil = DateTime.MinValue;
                 Emit("log_restored", t!.Count, Lang.T(wasExact ? "how_exact" : "how_prop"));
             }
-            if (wasManual && verified)
+            if (wasManual && verified && !undoRequested)
             {
                 // The user picked this record: it becomes the current layout of this screen.
                 trusted = true;
                 Save(cur, "manual");
             }
-            else if (verified && wasExact)
+            else if (verified && wasExact && !undoRequested)
                 trusted = true; // the saved layout of this exact screen is back in place
             else if (verified)
             {
                 Emit("log_adapted");
             }
-            MarkTrusted(cur);
+            if (verified && !undoRequested) RememberObserved(cur);
+            if (verified && undoRequested)
+            {
+                store.UndoLayout = null;
+                lastTrusted = null;
+                Emit("layout_undone");
+            }
         }
         catch { baseline = null; }
         store.LastKey = lastKey;

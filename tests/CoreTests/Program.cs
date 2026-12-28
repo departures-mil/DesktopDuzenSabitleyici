@@ -26,6 +26,7 @@ while (!Directory.Exists(Path.Combine(root, "tests", "fixtures"))) root = Path.G
 string fx = Path.Combine(root, "tests", "fixtures");
 string tmp = Path.Combine(Path.GetTempPath(), "dds-tests-" + Environment.ProcessId);
 Directory.CreateDirectory(tmp);
+Environment.SetEnvironmentVariable("DDS_DATA_DIR", Path.Combine(tmp, "app-data"));
 CoreState.FilePath = null; // testler diske yazmasın
 byte[] Sha(byte[] b) => SHA256.HashData(b);
 
@@ -320,16 +321,36 @@ await Group("KÖPRÜ: 1.0.11 güncelleyicisi + yeni istemci, yerel sahte GitHub 
     var ni = Updater.Plan(manifest, new Version(1, 0, 11), "1.0.11")!;
     bool? mode = null;
     long lastDone = 0;
-    var nf = await Updater.DownloadAsync(ni, (d, t) => lastDone = d, CancellationToken.None, pm => mode ??= pm, installedFile: oldExe);
+    var nf = await Updater.DownloadAsync(ni, (d, t) => lastDone = d, CancellationToken.None, pm => mode ??= pm, installedFile: oldExe,
+        cacheDirectory: Path.Combine(tmp, "online-patch"));
     Ok(mode == true && File.ReadAllBytes(nf).AsSpan().SequenceEqual(B) && lastDone == fcd.Length, "FCD1 yaması ile güncelleme (yalnızca değişen kısımlar)");
     var wrong = WriteTmp("wrong-installed.exe", Encoding.ASCII.GetBytes("baska exe"));
     var modes = new List<bool>();
-    var nf2 = await Updater.DownloadAsync(ni, (_, _) => { }, CancellationToken.None, pm => modes.Add(pm), installedFile: wrong);
+    var nf2 = await Updater.DownloadAsync(ni, (_, _) => { }, CancellationToken.None, pm => modes.Add(pm), installedFile: wrong,
+        cacheDirectory: Path.Combine(tmp, "online-fallback"));
     Ok(modes.SequenceEqual(new[] { true, false }) && File.ReadAllBytes(nf2).AsSpan().SequenceEqual(B), "yama tutmazsa tam dosyaya geçer, SHA-256 doğrulanır");
     var badInfo = ni with { PatchUrl = null, Sha256 = new string('0', 64) };
     bool threw = false;
-    try { await Updater.DownloadAsync(badInfo, (_, _) => { }, CancellationToken.None); } catch (InvalidDataException) { threw = true; }
+    try { await Updater.DownloadAsync(badInfo, (_, _) => { }, CancellationToken.None, cacheDirectory: Path.Combine(tmp, "bad")); }
+    catch (InvalidDataException) { threw = true; }
     Ok(threw, "SHA-256 uyuşmazsa güncelleme yapılmaz");
+    var local = Path.Combine(tmp, "updates");
+    Directory.CreateDirectory(local);
+    foreach (var (name, bytes) in files) File.WriteAllBytes(Path.Combine(local, name), bytes);
+    var localPlan = Updater.LocalPlan(local, new Version(1, 0, 11), oldExe)!;
+    modes.Clear();
+    var localFile = await Updater.DownloadAsync(localPlan, (_, _) => { }, CancellationToken.None, pm => modes.Add(pm),
+        oldExe, Path.Combine(tmp, "local-patch"));
+    Ok(modes.SequenceEqual(new[] { true }) && File.ReadAllBytes(localFile).SequenceEqual(B), "yerel doğrulanmış FCD1 güncellemesi");
+    modes.Clear();
+    await Updater.DownloadAsync(localPlan, (_, _) => { }, CancellationToken.None, pm => modes.Add(pm),
+        oldExe, Path.Combine(tmp, "local-patch"));
+    Ok(modes.Count == 0, "doğrulanmış paket yeniden indirilmez");
+    modes.Clear();
+    await Updater.DownloadAsync(localPlan, (_, _) => { }, CancellationToken.None, pm => modes.Add(pm),
+        wrong, Path.Combine(tmp, "local-fallback"));
+    Ok(modes.SequenceEqual(new[] { true, false }), "yerel kaynak uyuşmazsa yerel tam pakete dönülür");
+    Ok(Updater.LocalPlan(local, new Version(1, 1, 0), oldExe) == null, "kurulumdan sonra yerel bildirim kalkar");
     cts.Cancel();
     http.Stop();
 });
@@ -345,7 +366,6 @@ await Group("KÖPRÜ: 1.0.11 güncelleyicisi + yeni istemci, yerel sahte GitHub 
 
 string WriteTmp(string name, byte[] b) { var p = Path.Combine(tmp, name); File.WriteAllBytes(p, b); return p; }
 
-try { Directory.Delete(tmp, true); } catch { }
 await Group("1.2.0: ekran profilleri, en benzer kayıt, adlar", async () =>
 {
     MonitorInfo Mon(string model, int w, int h, int x, int dpi, bool prim, bool? inn) =>
@@ -374,7 +394,7 @@ await Group("1.2.0: ekran profilleri, en benzer kayıt, adlar", async () =>
     pLaptop.History[0].SavedUtc = DateTime.UtcNow.AddMinutes(5);
     var dell125 = Mon("DELA0B1", 3840, 2160, 0, 120, true, false);
     c = LayoutEngine.Choose(all, DisplayInfo.KeyOf(new() { dell125 }), new() { dell125 });
-    Ok(c?.p == pDell && c?.kind == SourceKind.Nearest, "bilinmeyen ekran → en benzer (aynı monitör), en yeni değil", c?.p.Key);
+    Ok(c?.p == pDell && c?.kind == SourceKind.SameScreens, "DPI değiştiğinde fiziksel monitörün kaydı seçilir", c?.p.Key);
 
     // Dizüstü + bilinmeyen harici monitör (aynı oranda) → Dizüstü + LG kaydı
     var other = Mon("AUS27AF", 2560, 1440, 1920, 96, false, false);
@@ -499,6 +519,96 @@ await Group("Ekran geçişi: gruplar, ekran profilleri ve boş hücreler", async
     await Task.CompletedTask;
 });
 
+await Group("HOME XMI27B2, OFFICE CMT27B1, LAPTOP EDO4245", async () =>
+{
+    var models = new[] { LayoutSimulation.Home, LayoutSimulation.Office, LayoutSimulation.Laptop };
+    var setups = models.Select(m => LayoutSimulation.Preset(m)).ToList();
+    setups.AddRange(models.SelectMany(a => models.Where(b => b != a).Select(b => LayoutSimulation.Preset(a, b))));
+    var home = setups[0];
+    var office = setups[1];
+    var laptop = setups[2];
+    Ok(home[0].Bounds.Size == new Size(2560, 1440) && home[0].Dpi == 96
+        && office[0].Bounds.Size == new Size(1920, 1080) && office[0].Dpi == 96
+        && laptop[0].Bounds.Size == new Size(2560, 1600) && laptop[0].Dpi == 168, "doğrulanmış üç fiziksel model");
+
+    foreach (var from in setups)
+    foreach (var to in setups)
+    {
+        var src = LayoutEngine.Shape(from, DisplayInfo.KeyOf(from), "test");
+        var grid = LayoutSimulation.Grid(from);
+        var icons = from.SelectMany((m, n) => new[] { new IconPos($"Group {n}: A", m.Work.Left + grid.Width, 0),
+            new IconPos($"Group {n}: B", m.Work.Left + grid.Width, grid.Height),
+            new IconPos($"Group {n}: C", m.Work.Left + 2 * grid.Width, grid.Height) }).ToList();
+        var snapshot = LayoutEngine.Capture(icons, from, grid, "manual");
+        var spacing = LayoutSimulation.Grid(to);
+        var expected = LayoutSimulation.Preview(new StoreData(), src, snapshot, to, spacing, icons);
+        var again = LayoutSimulation.Preview(new StoreData(), src, snapshot, to, spacing, icons.AsEnumerable().Reverse().ToList());
+        Ok(expected.Count == icons.Count && expected.Select(i => (i.X, i.Y)).Distinct().Count() == icons.Count
+            && expected.All(i => to.Any(m => m.Work.Contains(i.X, i.Y))) && expected.SequenceEqual(again),
+            $"{string.Join("+", from.Select(m => m.Model))} → {string.Join("+", to.Select(m => m.Model))}");
+    }
+
+    var store = new StoreData();
+    string homeKey = DisplayInfo.KeyOf(home);
+    var homeProfile = LayoutEngine.Shape(home, homeKey, "Home");
+    var spacingHome = LayoutSimulation.Grid(home);
+    var iconsHome = new List<IconPos> { new("Reports", 80, 100), new("Projects", 80, 200), new("Notes", 160, 200) };
+    store.Add(homeProfile, LayoutEngine.Capture(iconsHome, home, spacingHome, "manual"));
+    store.Displays[homeKey].Name = "HOME XIAOMI XMI27B2";
+    var draft = LayoutSimulation.Preview(store, homeProfile, store.Displays[homeKey].Latest!, home, spacingHome, iconsHome);
+    Ok(LayoutSimulation.Place(draft, "Notes", new Point(800, 700), home, spacingHome)
+        && iconsHome.Single(i => i.Key == "Notes").X == 160, "QHD üzerinde düzenleme çalışma kopyasında kalır");
+    Ok(LayoutSimulation.Place(draft, "Projects", new Point(800, 700), home, spacingHome)
+        && draft.Single(i => i.Key == "Notes") == new IconPos("Notes", 80, 200), "dolu hücreye sürükleme simgeleri değiştirir");
+    store.Pin(homeProfile, LayoutEngine.Capture(draft, home, spacingHome, "manual"));
+    var pinId = store.Displays[homeKey].Pinned!.Id;
+    store.Add(homeProfile, LayoutEngine.Capture(draft, home, spacingHome, "manual"));
+    Ok(store.Displays[homeKey].Pinned?.Id == pinId, "aynı koordinatlar tekrar kaydedilince sabitleme korunur");
+    for (int i = 0; i <= StoreData.MaxHistory; i++)
+        store.Add(homeProfile, LayoutEngine.Capture(new() { new IconPos("Reports", 200 + i * 10, 300) }, home, spacingHome, "user"));
+    var officeProfile = LayoutEngine.Shape(office, DisplayInfo.KeyOf(office), "Office");
+    store.Add(officeProfile, LayoutEngine.Capture(new() { new IconPos("Reports", 0, 0) }, office, spacingHome, "manual"));
+    var differentHome = new List<MonitorInfo> { LayoutSimulation.Create(LayoutSimulation.Home, 1920, 1080, 120) };
+    var alias = LayoutEngine.Shape(differentHome, DisplayInfo.KeyOf(differentHome), "Legacy alias");
+    store.Add(alias, LayoutEngine.Capture(new() { new IconPos("Reports", 900, 600) }, differentHome, spacingHome, "old"));
+    var choice = LayoutEngine.Choose(store.Displays.Values, alias.Key, differentHome, officeProfile.Key);
+    Ok(choice?.s.Id == pinId && choice?.p.Name == "HOME XIAOMI XMI27B2",
+        "çözünürlük ve DPI değişse de önce onaylı fiziksel model, yeni ofis kaydı veya eski takma ad seçilmez");
+
+    store.RememberUndo(LayoutEngine.Shape(home, homeKey, "Home"),
+        LayoutEngine.Capture(iconsHome, home, spacingHome, "presave"));
+    Storage.SaveStore(store, throwOnError: true);
+    store = Storage.LoadStore();
+    var pinned = store.Displays[homeKey].Pinned!;
+    var resumed = LayoutSimulation.Preview(store, store.Displays[officeProfile.Key], store.Displays[officeProfile.Key].Latest!,
+        home, spacingHome, iconsHome);
+    Ok(pinned.Id == pinId && resumed.SequenceEqual(draft)
+        && store.Displays[homeKey].Name == "HOME XIAOMI XMI27B2", "QHD sabitleme, geçmiş sınırı, ad ve yeniden açılış");
+    var changed = new List<IconPos> { iconsHome[0], iconsHome[1], new("New file", 80, 100) };
+    var restored = LayoutEngine.BuildAll(store.Displays.Values, store.Displays[homeKey], pinned, home, spacingHome, changed, out _);
+    Ok(restored.Count == 3 && restored.All(i => i.Key != "Notes") && restored.Select(i => (i.X, i.Y)).Distinct().Count() == 3
+        && restored.Where(i => i.Key != "New file").All(draft.Contains), "eklenen ve kaldırılan simgeler sabit konumları bozmaz");
+    store.Pin(homeProfile, LayoutEngine.Capture(restored, home, spacingHome, "manual"));
+    Ok(store.Displays[homeKey].Pinned!.Icons.Any(i => i.Key == "Notes"), "yeniden onayda geçici olarak olmayan simge hatırlanır");
+    var backup = store.UndoLayout!;
+    var undone = LayoutEngine.BuildAll(store.Displays.Values, backup, backup.Latest!, home, spacingHome, iconsHome, out _);
+    Ok(undone.SequenceEqual(iconsHome) && store.Displays[homeKey].Pinned!.Id != backup.Latest!.Id,
+        "otomatik geçiş yedeği kalıcı, geri alma onaylı düzenden bağımsız");
+    var foreign = new StoreData { UndoLayout = officeProfile };
+    Ok(SyncMerge.Merge(store, foreign).UndoLayout?.Key == homeKey, "eşitleme yerel geri alma yedeğini değiştirmez");
+    await Task.CompletedTask;
+});
+
+var prompt = new UpdatePromptSession();
+var version = new Version(1, 2, 6);
+var update = new UpdateInfo(version, "", 0);
+var older = new Version(1, 2, 5);
+Ok(!prompt.TryShow(update, older, false) && prompt.TryShow(update, older, true)
+    && !prompt.TryShow(update, older, true), "pencere hazır olunca oturumda bir kez sorulur");
+Ok(new UpdatePromptSession().TryShow(update, older, true)
+    && !new UpdatePromptSession().TryShow(update, version, true), "ertelemeyle yeniden açılışta görünür, kurulunca kalkar");
+
+try { Directory.Delete(tmp, true); } catch { }
 Console.WriteLine($"\n{pass} geçti, {fail} başarısız");
 return fail == 0 ? 0 : 1;
 

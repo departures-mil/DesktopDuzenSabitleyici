@@ -54,6 +54,8 @@ public sealed class Snapshot
     public int SpacingW { get; set; }
     public int SpacingH { get; set; }
     public List<IconEntry> Icons { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<MonitorRec>? Monitors { get; set; }
 }
 
 /// <summary>Everything known about one display configuration: its monitors and its own save history (newest first).</summary>
@@ -69,6 +71,8 @@ public sealed class Profile
     public DateTime NameUtc { get; set; }
 
     [JsonIgnore] public Snapshot? Latest => History.Count > 0 ? History[0] : null;
+    [JsonIgnore] public Snapshot? Pinned => History.FirstOrDefault(s => s.Source == "pinned");
+    [JsonIgnore] public Snapshot? Preferred => Pinned ?? History.FirstOrDefault(s => s.Source != "old");
 
     /// <summary>Listede görünen ad: kullanıcının adı → otomatik ad → eski ayrıntılı metin.</summary>
     [JsonIgnore] public string Title =>
@@ -130,6 +134,29 @@ public sealed class StoreData
     public Dictionary<string, Profile> Displays { get; set; } = new();
     public string LastKey { get; set; } = "";
     public List<ArchiveEntry> Archive { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Profile? UndoLayout { get; set; }
+
+    public void RememberUndo(Profile shape, Snapshot snapshot)
+    {
+        shape.History.Add(snapshot);
+        UndoLayout = shape;
+    }
+
+    public void Pin(Profile shape, Snapshot snapshot)
+    {
+        if (Displays.TryGetValue(shape.Key, out var profile) && profile.Pinned is { } previous)
+        {
+            var known = snapshot.Icons.Select(i => i.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var monitors = shape.Monitors.Select((m, i) => new MonitorInfo(i.ToString(CultureInfo.InvariantCulture),
+                m.Model, m.Bounds, m.Work, m.Primary, m.Dpi, m.Internal)).ToList();
+            var spacing = new Size(snapshot.SpacingW, snapshot.SpacingH);
+            var absent = LayoutEngine.Build(profile, previous, monitors, spacing, out _).Where(i => !known.Contains(i.Key)).ToList();
+            snapshot.Icons.AddRange(LayoutEngine.Capture(absent, monitors, spacing, "pinned").Icons);
+        }
+        snapshot.Source = "pinned";
+        Add(shape, snapshot);
+    }
 
     // ---- legacy fields (v1.0.0 / v1.0.1) ----
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Layout? Master { get; set; }
@@ -157,7 +184,7 @@ public sealed class StoreData
                 p.Monitors = shape.Monitors;
             }
         }
-        if (p.Latest is { } last && LayoutEngine.SameIcons(last, snap))
+        if (snap.Source != "pinned" && p.Latest is { } last && LayoutEngine.SameIcons(last, snap))
         {
             // Same arrangement again: only upgrade a weak source (e.g. auto) to a stronger one (manual).
             if (Rank(snap.Source) > Rank(last.Source)) last.Source = snap.Source;
@@ -168,14 +195,17 @@ public sealed class StoreData
         return true;
     }
 
-    static int Rank(string s) => s is "manual" or "hotkey" ? 2 : s == "user" ? 1 : 0;
+    internal static int Rank(string s) => s is "pinned" ? 3 : s is "manual" or "hotkey" ? 2 : s == "user" ? 1 : 0;
 
     /// <summary>Geçmişi en yeni MaxHistory kayda indirir; taşan kayıtlar arşive gider (silinmez).</summary>
     public void Trim(Profile p)
     {
-        var sorted = p.History.OrderByDescending(h => h.SavedUtc).ToList();
-        foreach (var old in sorted.Skip(MaxHistory)) ToArchive(p, old, "old");
-        p.History = sorted.Take(MaxHistory).ToList();
+        var sorted = p.History.OrderByDescending(h => h.SavedUtc).ThenBy(h => h.Id, StringComparer.Ordinal).ToList();
+        var pin = sorted.FirstOrDefault(h => h.Source == "pinned");
+        var kept = sorted.Take(MaxHistory).ToList();
+        if (pin != null && !kept.Contains(pin)) kept[^1] = pin;
+        foreach (var old in sorted.Except(kept)) ToArchive(p, old, "old");
+        p.History = kept;
     }
 
     public void ToArchive(Profile p, Snapshot s, string reason)
@@ -278,6 +308,7 @@ public sealed class Settings
     public bool StartWithWindows { get; set; } = true;
     public bool DisableAutoArrange { get; set; } = true;
     public bool AutoSave { get; set; } = true;
+    public bool OfflineUpdates { get; set; }
     public string? TokenEnc { get; set; }
     public string? GistId { get; set; }
     public bool TrayHintShown { get; set; }

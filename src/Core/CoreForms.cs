@@ -7,6 +7,7 @@ public static class News
 {
     public static readonly (string v, string tr, string en, string ar)[] Items =
     {
+        ("1.2.6", "Ekran geçişi yedeğini tek tıkla geri alın. QHD ve çift ekran düzenlerini deneyin, düzenleyin ve onaylayıp sabitleyin.", "Undo a display transition in one click. Simulate, edit and pin QHD and dual-display layouts.", "تراجع عن انتقال الشاشة بنقرة واحدة. حاكِ تخطيطات QHD والشاشتين وعدّلها وثبّتها."),
         ("1.2.5", "Yeni sürüm bulunduğunda açılışta güncelleme veya erteleme seçeneği gösterilir.", "Choose to install or defer a new update at startup.", "اختر تثبيت التحديث الجديد أو تأجيله عند بدء التشغيل."),
         ("1.2.4", "Simge profillerini yedekleyip içe aktarın.", "Back up and import icon profiles.", "انسخ ملفات تعريف الأيقونات احتياطياً واستوردها."),
         ("1.2.3", "Windows uygulamasında Ctrl+F ile ekrandaki kelimeleri arayabilirsiniz.", "Use Ctrl+F to find words on the current screen in the Windows app.", "يمكنك البحث عن الكلمات في الشاشة الحالية لتطبيق ويندوز باستخدام Ctrl+F."),

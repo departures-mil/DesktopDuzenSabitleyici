@@ -33,20 +33,29 @@ public sealed class MainForm : Form
     bool half => winMode == WinMode.Half;
     DateTime? lastSyncedSave;
     UpdateInfo? update;
-    Version? promptedVersion;
+    readonly UpdatePromptSession updatePrompt = new();
+    readonly bool updatedStartup, startMinimized;
+    bool waitingForActivation, checkingUpdate;
 
     async Task PromptForUpdate()
     {
-        if (shot || !Visible || updating || update is not { } latest || promptedVersion == latest.Version) return;
-        promptedVersion = latest.Version;
-        var apply = new TaskDialogButton(CoreStrings.T("fc.ann.update"));
-        var later = new TaskDialogButton(Lang.Current switch { "en" => "Later", "ar" => "لاحقاً", _ => "Daha sonra" });
+        if (shot || !updatePrompt.TryShow(update, Updater.Current,
+            Visible && WindowState != FormWindowState.Minimized && !waitingForActivation && !updating)) return;
+        var latest = update!;
+        if (ShowUpdatePrompt(latest)) await AutoInstall(latest);
+    }
+
+    bool ShowUpdatePrompt(UpdateInfo latest, Action<TaskDialogButton, TaskDialogButton>? onCreated = null)
+    {
+        var apply = new TaskDialogButton(Lang.T("update_now"));
+        var later = new TaskDialogButton(Lang.T("update_later"));
         var page = new TaskDialogPage {
             Caption = Lang.T("app_title"),
             Heading = CoreStrings.T1("fc.update.avail", "v", latest.Version.ToString(3)),
             Buttons = { apply, later }, DefaultButton = later, AllowCancel = true
         };
-        if (TaskDialog.ShowDialog(this, page) == apply) await AutoInstall(latest);
+        if (onCreated != null) page.Created += (_, _) => BeginInvoke(() => onCreated(apply, later));
+        return TaskDialog.ShowDialog(this, page) == apply;
     }
     bool updating;
     int manualUpdateGeneration;
@@ -62,6 +71,7 @@ public sealed class MainForm : Form
     ContextMenuStrip lvMenu = null!;
     ToolStripMenuItem miRename = null!;
     Button bProtect = null!, bSaveNow = null!, bRestore = null!, bPreviewNow = null!;
+    Button bLayout = null!, bUndo = null!;
     Button bExportProfiles = null!, bImportProfiles = null!;
     Label hSettings = null!, lMode = null!, lLang = null!;
     Button bContact = null!, bArchive = null!, bCheckUpd = null!, bWhatsNew = null!, bOnboard = null!;
@@ -72,6 +82,7 @@ public sealed class MainForm : Form
     Button bBell = null!;
     Announcements announcements = null!;
     CheckBox cAuto = null!, cStartup = null!, cAutoSave = null!;
+    CheckBox cOfflineUpdates = null!;
     Label lSaveInfo = null!, lModeInfo = null!;
     Label lUsageH = null!, lUsage = null!;
     ComboBox cLang = null!;
@@ -97,9 +108,13 @@ public sealed class MainForm : Form
         return base.ProcessCmdKey(ref msg, keys);
     }
 
-    public MainForm(bool startHidden, Settings? s = null, StoreData? st = null, bool screenshot = false)
+    public MainForm(bool startHidden, Settings? s = null, StoreData? st = null, bool screenshot = false,
+        bool updatedStartup = false, bool startMinimized = false)
     {
         this.startHidden = startHidden;
+        this.updatedStartup = updatedStartup;
+        this.startMinimized = startMinimized;
+        waitingForActivation = updatedStartup;
         shot = screenshot;
         settings = s ?? Storage.LoadSettings();
         store = st ?? Storage.LoadStore();
@@ -156,7 +171,16 @@ public sealed class MainForm : Form
             if (Installer.MigrateName(store)) Storage.SaveStore(store);
             SystemEvents.UserPreferenceChanged += OnSystemPrefs;
         }
-        VisibleChanged += async (_, _) => await PromptForUpdate();
+        VisibleChanged += (_, _) => { if (Visible) BeginInvoke(async () => await PromptForUpdate()); };
+        Activated += (_, _) =>
+        {
+            if (waitingForActivation)
+            {
+                waitingForActivation = false;
+                BeginInvoke(Intro);
+            }
+            BeginInvoke(async () => await PromptForUpdate());
+        };
         updateTimer.Tick += async (_, _) => await CheckUpdateSilently();
         autoSyncTimer.Tick += async (_, _) => await AutoSync();
         usageTimer.Tick += (_, _) => UpdateUsage();
@@ -168,6 +192,8 @@ public sealed class MainForm : Form
     }
 
     // ---------------- window behaviour ----------------
+
+    protected override bool ShowWithoutActivation => waitingForActivation;
 
     protected override CreateParams CreateParams
     {
@@ -206,14 +232,14 @@ public sealed class MainForm : Form
             usageTimer.Start();
             inboxTimer.Start();
             trimTimer.Start();
-            if (!startHidden) Intro();
+            if (!startHidden && !updatedStartup) Intro();
             // Bilgisayar açılırken (--tray) koruma hemen çalışır; güncelleme denetimi, gelen kutusu ve duyurular
             // Windows'un açılışını yavaşlatmamak için 45 saniye sonra başlar.
             bool boot = startHidden;
+            _ = CheckUpdateSilently();
             await Task.Delay(boot ? 45000 : 4000);
             if (boot && !Visible) TrimMemory();
             _ = Inbox.FlushAsync();
-            await CheckUpdateSilently();
             await announcements.StartAsync();
         });
     }
@@ -222,6 +248,7 @@ public sealed class MainForm : Form
     {
         base.OnLoad(e);
         ApplyFull();
+        if (startMinimized) WindowState = FormWindowState.Minimized;
     }
 
     /// <summary>Tam ekran (her açılışta): ekranın tamamı.</summary>
@@ -497,7 +524,11 @@ public sealed class MainForm : Form
         bRestore.Click += (_, _) => guard.RestoreNow();
         bPreviewNow = Theme.ActionButton("", Btn.Accent2);
         bPreviewNow.Click += (_, _) => OpenPreview(null);
-        actions.Controls.AddRange(new Control[] { bSaveNow, bRestore, bPreviewNow, bProtect });
+        bLayout = Theme.ActionButton("", Btn.Primary);
+        bLayout.Click += (_, _) => OpenEditor();
+        bUndo = Theme.ActionButton("", Btn.Secondary);
+        bUndo.Click += (_, _) => guard.Undo();
+        actions.Controls.AddRange(new Control[] { bLayout, bUndo, bSaveNow, bRestore, bPreviewNow, bProtect });
         hLog = Section(sFont);
         lb = new ListBox
         {
@@ -609,12 +640,23 @@ public sealed class MainForm : Form
         var aboutRow = new FlowLayoutPanel { AutoSize = true, WrapContents = true, BackColor = Theme.Card, Margin = new Padding(0, 0, 0, 0) };
         bCheckUpd = Theme.ActionButton("", Btn.Secondary);
         bCheckUpd.Click += (_, _) => UpdateClicked();
+        cOfflineUpdates = new CheckBox { AutoSize = true, ForeColor = Theme.Text, Checked = settings.OfflineUpdates };
+        cOfflineUpdates.CheckedChanged += async (_, _) =>
+        {
+            if (loading) return;
+            settings.OfflineUpdates = cOfflineUpdates.Checked;
+            Storage.SaveSettings(settings);
+            manualUpdateGeneration++;
+            update = null;
+            UpdateUpdateButton();
+            await CheckUpdateSilently();
+        };
         bWhatsNew = Theme.ActionButton("", Btn.Secondary);
         bWhatsNew.Click += (_, _) => ShowWhatsNew();
         bOnboard = Theme.ActionButton("", Btn.Secondary);
         bOnboard.Click += (_, _) => ShowOnboarding();
         aboutRow.Controls.AddRange(new Control[] { bCheckUpd, bWhatsNew, bOnboard });
-        fset.Controls.AddRange(new Control[] { hAbout, lAbout, aboutRow });
+        fset.Controls.AddRange(new Control[] { hAbout, lAbout, aboutRow, cOfflineUpdates });
 
         bAgent = Theme.ActionButton("", Btn.Secondary);
         bAgent.Margin = new Padding(0, D(16), 0, 0);
@@ -761,6 +803,8 @@ public sealed class MainForm : Form
         lHow.Text = Lang.T("how_it_works");
         lScreensH.Text = Lang.T("screens");
         bSaveNow.Text = Lang.T("save_now");
+        bLayout.Text = Lang.T("layout_editor");
+        bUndo.Text = Lang.T("layout_undo");
         bRestore.Text = Lang.T("restore_now");
         bExportProfiles.Text = Lang.T("profiles_export");
         bImportProfiles.Text = Lang.T("profiles_import");
@@ -786,6 +830,8 @@ public sealed class MainForm : Form
         hAbout.Text = CoreStrings.T("fc.settings.about");
         lAbout.Text = $"{Lang.T("app_title")} · {CoreStrings.T("fc.settings.version")} {Updater.CurrentText}";
         bCheckUpd.Text = CoreStrings.T("fc.update.check");
+        cOfflineUpdates.Text = Lang.T("update_offline");
+        tips.SetToolTip(cOfflineUpdates, Updater.LocalDirectory);
         bWhatsNew.Text = CoreStrings.T("fc.wn.show");
         bOnboard.Text = CoreStrings.T("fc.ob.reopen");
         hProfiles.Text = Lang.T("profiles_hdr");
@@ -837,6 +883,7 @@ public sealed class MainForm : Form
         bool on = settings.Protect;
         lStatus.Text = Lang.T(on ? "prot_on" : "prot_off");
         lStatus.ForeColor = on ? Theme.GreenText : Theme.RedText;
+        bUndo.Enabled = guard.CanUndo;
         bProtect.Text = Lang.T(on ? "btn_prot_off" : "btn_prot_on");
 
         var mons = guard.Monitors.Count > 0 ? guard.Monitors : DisplayInfo.GetMonitors();
@@ -947,10 +994,28 @@ public sealed class MainForm : Form
     {
         var ids = lv.Items.Cast<ListViewItem>().Select(i => i.Tag as string).OfType<string>().ToList();
         if (ids.Count == 0) { OnLog("log_noLayout", Array.Empty<object>()); return; }
-        snapId ??= store.Displays.TryGetValue(guard.CurrentKey, out var cp) && cp.Latest != null ? cp.Latest.Id : ids[0];
+        snapId ??= store.Displays.TryGetValue(guard.CurrentKey, out var cp) ? cp.Preferred?.Id ?? ids[0] : ids[0];
         int idx = Math.Max(0, ids.IndexOf(snapId));
-        using var f = new PreviewForm(store, ids, idx, () => guard.CurrentKey, id => guard.RestoreSnapshot(id));
-        f.ShowDialog(this);
+        string? edit = null;
+        using (var f = new PreviewForm(store, ids, idx, () => guard.CurrentKey, id => guard.RestoreSnapshot(id), id => edit = id))
+            f.ShowDialog(this);
+        if (edit != null) OpenEditor(edit);
+    }
+
+    void OpenEditor(string? id = null)
+    {
+        if (shot) return;
+        try
+        {
+            var actual = DisplayInfo.GetMonitors();
+            if (actual.Count == 0) throw new InvalidOperationException(Lang.T("layout_changed"));
+            var icons = DesktopIcons.Read();
+            using var editor = new LayoutEditor(store, actual, DesktopIcons.LastSpacing, icons, guard.ApplyPreview,
+                id == null ? null : store.Find(id));
+            editor.ShowDialog(this);
+            RefreshInfo();
+        }
+        catch (Exception ex) { OnLog("log_err", new object[] { ex.Message }); }
     }
 
     /// <summary>Seçili kaydın ekran düzenine ad verir ("Ofis masası" gibi). Boş bırakılırsa otomatik ad kullanılır.</summary>
@@ -1021,35 +1086,66 @@ public sealed class MainForm : Form
         bUpdate.Enabled = bCheckUpd.Enabled = !updating;
         if (update != null)
         {
+            bUpdate.Text = Lang.T("update_now") + " " + update.Version.ToString(3);
+            if (bUpdate.Tag is not true) { bUpdate.Tag = true; bUpdate.Font = Theme.F(9.5f, true); }
+            bUpdate.Width = TextRenderer.MeasureText(bUpdate.Text, bUpdate.Font).Width + D(16);
             bUpdate.ForeColor = Look.Tok("ok-text", Theme.TitleBg);
             bUpdate.BackColor = Look.Tok("ok-soft", Theme.TitleBg);
             tips.SetToolTip(bUpdate, CoreStrings.T1("fc.update.avail", "v", update.Version.ToString(3)) + " — " + CoreStrings.T("fc.update.press"));
         }
         else
         {
+            bUpdate.Text = Theme.GDownload;
+            if (bUpdate.Tag is true) { bUpdate.Tag = null; bUpdate.Font = Fonts.Icon(10f); }
+            bUpdate.Width = D(50);
             bUpdate.ForeColor = Theme.Text;
             bUpdate.BackColor = Theme.TitleBg;
             tips.SetToolTip(bUpdate, CoreStrings.T("fc.update"));
         }
     }
 
+    void SetUpdate(UpdateInfo? available)
+    {
+        update = available;
+        UpdateUpdateButton();
+    }
+
+    internal void VerifyUpdatePrompt(bool restart)
+    {
+        if (!shot) throw new InvalidOperationException();
+        var current = Updater.Current;
+        var next = new UpdateInfo(new Version(current.Major, current.Minor, current.Build + 1), "", 0);
+        SetUpdate(next);
+        if (!updatePrompt.TryShow(update, current, Visible)) throw new InvalidOperationException("Startup update prompt missing");
+        bool confirmed = ShowUpdatePrompt(next, (apply, later) => (restart ? apply : later).PerformClick());
+        if (confirmed != restart || updatePrompt.TryShow(update, current, Visible)
+            || !bUpdate.Visible || !bUpdate.Enabled || !bUpdate.Text.Contains(next.Version.ToString(3)))
+            throw new InvalidOperationException("Update prompt or toolbar state");
+        SetUpdate(null);
+        if (updatePrompt.TryShow(update, next.Version, Visible) || bUpdate.Text != Theme.GDownload)
+            throw new InvalidOperationException("Installed update still shown");
+    }
+
     async Task CheckUpdateSilently()
     {
-        if (updating) return;
+        if (shot || updating || checkingUpdate) return;
+        checkingUpdate = true;
         var generation = manualUpdateGeneration;
         try
         {
-            var u = await Updater.CheckAsync();
+            var u = await Updater.CheckAsync(offline: settings.OfflineUpdates);
             if (updating || IsDisposed || generation != manualUpdateGeneration) return;
-            if (u != null && (update == null || u.Version > update.Version))
-            {
-                update = u;
+            if (u != null && u.Version != update?.Version)
                 OnLog("log_update", new object[] { u.Version.ToString(3) });
-                UpdateUpdateButton();
-                await PromptForUpdate();
-            }
+            SetUpdate(u);
+            await PromptForUpdate();
         }
         catch { }
+        finally
+        {
+            checkingUpdate = false;
+            if (!updating && !IsDisposed && generation != manualUpdateGeneration) _ = CheckUpdateSilently();
+        }
     }
 
     async Task<bool> AutoInstall(UpdateInfo u)
@@ -1060,7 +1156,7 @@ public sealed class MainForm : Form
         {
             var file = await Updater.DownloadAsync(u, (_, _) => { }, CancellationToken.None);
             tray.ShowBalloonTip(3000, Lang.T("app_title"), CoreStrings.T("fc.update.installing") + " v" + u.Version.ToString(3), ToolTipIcon.Info);
-            Updater.ApplyAndRestart(file, u);
+            Updater.ApplyAndRestart(file, u, hidden: !Visible, minimized: WindowState == FormWindowState.Minimized);
             await Task.Delay(800);
             ExitApp();
             return true;
@@ -1081,7 +1177,7 @@ public sealed class MainForm : Form
         UpdateUpdateButton();
         try
         {
-            using var f = new UpdateForm();
+            using var f = new UpdateForm(settings.OfflineUpdates, update, () => (!Visible, WindowState == FormWindowState.Minimized));
             if (f.ShowDialog(this) == DialogResult.OK && f.Installed) ExitApp();
         }
         finally

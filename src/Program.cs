@@ -24,7 +24,7 @@ static class Program
         using var mutex = new Mutex(true, "DesktopDuzenSabitleyici_Single_v1", out bool first);
         if (!first)
         {
-            if (args.Contains("--tray")) return 0; // already running: stay quiet at startup
+            if (args.Contains("--tray") || args.Contains("--updated")) return 0;
             try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
             return 0;
         }
@@ -32,7 +32,8 @@ static class Program
         InstallCrashReporting();
         ApplicationConfiguration.Initialize();
         Fonts.Load();
-        Application.Run(new MainForm(startHidden: args.Contains("--tray")));
+        Application.Run(new MainForm(startHidden: args.Contains("--tray"),
+            updatedStartup: args.Contains("--updated"), startMinimized: args.Contains("--minimized")));
         GC.KeepAlive(mutex);
         return 0;
     }
@@ -76,18 +77,62 @@ static class Program
         };
         Lang.Current = s.Lang;
         CoreStrings.Lang = () => Lang.Current;
-        var st = SampleStore();
         ApplicationConfiguration.Initialize();
         Fonts.Load();
+        if (Arg("--dialog") == "qhd") return CaptureQhd(args[1]);
+        var st = SampleStore();
         int code = 0;
         var form = new MainForm(false, s, st, screenshot: true);
         form.Shown += async (_, _) =>
         {
-            try { await form.CaptureAsync(args[1], Arg("--dialog")); }
+            try
+            {
+                if (Arg("--dialog") == "update")
+                {
+                    form.VerifyUpdatePrompt(restart: false);
+                    using var reopened = new MainForm(false, s, st, screenshot: true);
+                    reopened.Show();
+                    reopened.VerifyUpdatePrompt(restart: true);
+                    reopened.Close();
+                    await form.CaptureAsync(args[1], null);
+                }
+                else await form.CaptureAsync(args[1], Arg("--dialog"));
+            }
             catch (Exception ex) { Console.Error.WriteLine(ex); code = 1; }
             Application.Exit();
         };
         Application.Run(form);
+        return code;
+    }
+
+    static int CaptureQhd(string file)
+    {
+        var office = LayoutSimulation.Preset(LayoutSimulation.Office);
+        Size spacing = LayoutSimulation.Grid(office);
+        var examples = new List<IconPos>
+        {
+            new("Projects", 0, 0), new("Notes", 0, 100), new("Tasks", 0, 200),
+            new("Reports", 80, 0), new("Drafts", 80, 100), new("Budget", 80, 200),
+            new("Photos", 1600, 100), new("Design", 1680, 100),
+            new("Clips", 1600, 200), new("Audio", 1680, 200),
+            new("Archive", 160, 800), new("Exports", 240, 800), new("Tools", 320, 800),
+        };
+        using var editor = new LayoutEditor(new StoreData(), office, spacing, examples, (_, _) => { }, demo: true);
+        int code = 0;
+        editor.Shown += async (_, _) =>
+        {
+            try
+            {
+                await Task.Delay(350);
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file))!);
+                using var bmp = new Bitmap(editor.Width, editor.Height);
+                editor.DrawToBitmap(bmp, new Rectangle(0, 0, editor.Width, editor.Height));
+                bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex); code = 1; }
+            editor.Close();
+        };
+        Application.Run(editor);
         return code;
     }
 

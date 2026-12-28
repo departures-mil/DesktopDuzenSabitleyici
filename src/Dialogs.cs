@@ -10,6 +10,9 @@ public sealed class UpdateForm : Form
     readonly ProgressBar bar;
     readonly Button bCancel;
     readonly CancellationTokenSource cts = new();
+    readonly bool offline;
+    readonly UpdateInfo? available;
+    readonly Func<(bool hidden, bool minimized)> visibility;
     bool running, patch;
     ProgressTracker? tracker;
 
@@ -17,8 +20,11 @@ public sealed class UpdateForm : Form
 
     int D(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
-    public UpdateForm()
+    public UpdateForm(bool offline, UpdateInfo? available, Func<(bool hidden, bool minimized)> visibility)
     {
+        this.offline = offline;
+        this.available = available;
+        this.visibility = visibility;
         Text = CoreStrings.T("fc.update");
         Icon = Theme.AppIcon();
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -48,7 +54,7 @@ public sealed class UpdateForm : Form
         {
             lTitle.Text = CoreStrings.T("fc.update.checking");
             bar.Style = ProgressBarStyle.Marquee;
-            var info = await Updater.CheckAsync(cts.Token);
+            var info = available ?? await Updater.CheckAsync(cts.Token, offline);
             bar.Style = ProgressBarStyle.Continuous;
             if (info == null)
             {
@@ -78,7 +84,8 @@ public sealed class UpdateForm : Form
             cts.Token.ThrowIfCancellationRequested();
 
             lTitle.Text = CoreStrings.T(info.NeedsSetup ? "fc.update.installing" : "fc.update.restarting");
-            Updater.ApplyAndRestart(file, info);
+            var (hidden, minimized) = visibility();
+            Updater.ApplyAndRestart(file, info, hidden, minimized);
             Installed = true;
             bCancel.Enabled = false;
             await Task.Delay(700);

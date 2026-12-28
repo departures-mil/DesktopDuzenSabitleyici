@@ -24,7 +24,7 @@ public sealed class PreviewForm : Form
 
     int D(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
 
-    public PreviewForm(StoreData store, List<string> ids, int index, Func<string> currentKey, Action<string> restore)
+    public PreviewForm(StoreData store, List<string> ids, int index, Func<string> currentKey, Action<string> restore, Action<string> edit)
     {
         this.store = store;
         this.ids = ids;
@@ -56,7 +56,9 @@ public sealed class PreviewForm : Form
         bHere = Theme.ActionButton("", Btn.Secondary);
         bSaved.Click += (_, _) => { showOnCurrent = false; ShowRecord(); };
         bHere.Click += (_, _) => { showOnCurrent = true; ShowRecord(); };
-        modes.Controls.AddRange(new Control[] { bSaved, bHere });
+        var editor = Theme.ActionButton(Lang.T("layout_editor"), Btn.Secondary);
+        editor.Click += (_, _) => { if (CurrentId is string id) { edit(id); Close(); } };
+        modes.Controls.AddRange(new Control[] { bSaved, bHere, editor });
         hf.Controls.AddRange(new Control[] { lTitle, lBadge, lInfo, lLegend, modes });
         header.Controls.Add(hf);
 
@@ -180,7 +182,7 @@ public sealed class PreviewForm : Form
         lInfo.Text = Lang.F("pv_info", s.SavedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"), s.Icons.Count,
             Lang.T("src_" + s.Source), pos, p.History.Count, index + 1, ids.Count);
 
-        var mons = MonsOf(p);
+        var mons = s.Monitors ?? MonsOf(p);
         var lines = new List<string> { Lang.T(showOnCurrent && !isCurrent ? "pv_legend_now" : "pv_legend_saved") };
         if (showOnCurrent && !isCurrent)
             lines.AddRange(curMons.Select((m, i) => "    " + MonText(MonitorRec.From(m), i)));
